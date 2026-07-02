@@ -183,6 +183,56 @@ def find_ticket_data_file(directory):
     return json_files[0] if json_files else None
 
 
+def find_ticket_directory(ticket_id, print_root_dir=None):
+    """Locate a ticket directory by ticket id in the print root or archive folder."""
+    root_dir = Path(print_root_dir or PRINT_ROOT_DIR)
+    if not root_dir.exists():
+        return None
+
+    search_roots = [root_dir, root_dir / "archive"]
+    for base in search_roots:
+        if not base.exists():
+            continue
+        for subdir in sorted(base.iterdir()):
+            if not subdir.is_dir():
+                continue
+            match = re.match(r"^(\d+)\s*-\s*(.+)$", subdir.name.strip())
+            if match and int(match.group(1)) == int(ticket_id):
+                return subdir
+    return None
+
+
+def move_ticket_directory_for_ticket(ticket_id, target_status, print_root_dir=None):
+    """Move a ticket directory to or from the archive folder based on ticket status."""
+    root_dir = Path(print_root_dir or PRINT_ROOT_DIR)
+    if not root_dir.exists():
+        return None
+
+    current_dir = find_ticket_directory(ticket_id, print_root_dir=root_dir)
+    if not current_dir:
+        return None
+
+    archive_dir = root_dir / "archive"
+    archive_dir.mkdir(parents=True, exist_ok=True)
+
+    desired_parent = archive_dir if str(target_status).lower() == "closed" else root_dir
+    if current_dir.parent == desired_parent:
+        return current_dir
+
+    target_dir = desired_parent / current_dir.name
+    if target_dir.exists() and target_dir.resolve() != current_dir.resolve():
+        suffix = 1
+        while True:
+            candidate = desired_parent / f"{current_dir.name} ({suffix})"
+            if not candidate.exists():
+                target_dir = candidate
+                break
+            suffix += 1
+
+    current_dir.rename(target_dir)
+    return target_dir
+
+
 def get_print_quantity_from_metadata(metadata):
     """Extract a positive print quantity from ticket metadata."""
     if not isinstance(metadata, dict):
@@ -450,6 +500,10 @@ def update_ticket(tid):
     updates = {k: v for k, v in data.items() if k in allowed}
     if not updates:
         return jsonify({"error": "nothing to update"}), 400
+
+    current_ticket = row_to_dict(db.execute("SELECT id, external_ticket_id, status FROM tickets WHERE id=?", (tid,)).fetchone())
+    if not current_ticket:
+        return jsonify({"error": "not found"}), 404
     # Accept a few frontend status aliases and map them to canonical DB values
     status_aliases = {
         "awaiting_filament": "awaiting_input",
@@ -470,6 +524,14 @@ def update_ticket(tid):
     set_clause = ", ".join(f"{k}=?" for k in updates)
     db.execute(f"UPDATE tickets SET {set_clause} WHERE id=?", (*updates.values(), tid))
     db.commit()
+
+    if "status" in updates:
+        target_status = updates["status"]
+        try:
+            move_ticket_directory_for_ticket(current_ticket.get("external_ticket_id") or tid, target_status)
+        except Exception as exc:
+            print(f"Warning: failed to move ticket directory for ticket {tid}: {exc}")
+
     ticket = ticket_with_prints(db, tid)
     if not ticket:
         return jsonify({"error": "not found"}), 404
