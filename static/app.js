@@ -123,6 +123,8 @@ function showTicketBoard() {
 
 function renderClosedTicketCard(t) {
   const issueLabel = t.issues && t.issues.length ? `<span class="board-card-issue">⚠ ${esc(t.issues.join(', '))}</span>` : '';
+  const description = t.description ? `<div class="board-card-description board-card-description-preview">${esc(t.description)}</div>` : '';
+  const responsible = t.responsible ? `<div class="board-card-meta"><span>Responsible: ${esc(t.responsible)}</span></div>` : '';
   return `
     <div class="board-card ticket-card delivered-card">
       <div class="board-card-summary">
@@ -131,6 +133,8 @@ function renderClosedTicketCard(t) {
           <div class="board-card-meta">
             <span style="font-size: 10px; color: var(--text3);">Created ${fmtDate(t.created_at)}</span>
           </div>
+          ${responsible}
+          ${description}
           <div class="board-card-meta">
             <span>Closed ${fmtDate(t.closed_at)}</span>
           </div>
@@ -139,6 +143,9 @@ function renderClosedTicketCard(t) {
           </div>
         </div>
         <button class="board-card-toggle" onclick="selectTicket(${t.id})">›</button>
+      </div>
+      <div class="board-card-actions">
+        <span onclick="event.stopPropagation(); reopenTicket(${t.id})" class="board-card-link board-card-reopen-link">Reopen</span>
       </div>
       ${issueLabel}
     </div>
@@ -197,6 +204,10 @@ function renderTicketCard(t) {
   
   // Notes section
   const notesHtml = t.notes ? `<span class="ticket-notes-text" onclick="editTicketNotes(event, ${t.id})" title="Click to edit">${esc(t.notes)}</span>` : `<span class="ticket-notes-text ticket-notes-empty" onclick="editTicketNotes(event, ${t.id})" title="Click to add notes">Add notes…</span>`;
+  const showExpanded = expandedTicketCards.has(t.id);
+  const descriptionPreview = t.description ? `<div class="board-card-description board-card-description-preview">${esc(t.description)}</div>` : '';
+  const expandedDescription = showExpanded && t.description ? `<div class="board-card-expanded-description">${esc(t.description)}</div>` : '';
+  const responsible = t.responsible ? `<div class="board-card-meta board-card-meta-row"><span>Responsible: ${esc(t.responsible)}</span></div>` : '<div class="board-card-meta board-card-meta-row"><span>Responsible: Unassigned</span></div>';
   
   return `
     <div class="board-card ticket-card ${isActive} ${isExpandedCard}"
@@ -209,14 +220,16 @@ function renderTicketCard(t) {
       <div class="board-card-summary">
         <div class="board-card-meta">
           <span style="font-size: 11px; color: var(--text2);">${fmtDate(t.created_at)}</span> | 
-          <span>${t.requester ? esc(t.requester) : 'No requester'}</span> | 
-          <span onclick="toggleTicketDetails(event, ${t.id})" class="board-card-link">${expandedTicketCards.has(t.id) ? 'Collapse' : 'Expand'}</span>
+          <span>${t.requester ? esc(t.requester) : 'No requester'}</span>
         </div>
-        <div class="board-card-meta">
-        </div>
+        ${responsible}
+        ${showExpanded ? '' : descriptionPreview}
         <div class="board-card-meta">
           <span>⏱ ${formatTime(t.remaining_time_minutes)}</span>
           <span>🧵 ${t.remaining_filament_g.toFixed(0)}g</span>
+        </div>
+        <div class="board-card-actions">
+          <span onclick="toggleTicketDetails(event, ${t.id})" class="board-card-link">${expandedTicketCards.has(t.id) ? 'Collapse' : 'Expand'}</span>
         </div>
         <div class="ticket-notes-section">${notesHtml}</div>
         <div class="print-status-grid">
@@ -240,12 +253,14 @@ function renderTicketCard(t) {
       </div>
       ${issueLabel}
       <div class="board-card-details">
+        ${expandedDescription}
         ${t.prints && t.prints.length ? t.prints.map(p => `
           <div class="board-card-row ticket-print-row">
             <span class="ticket-print-name">${esc(p.filename)}</span>
             <span class="board-card-pill ${badgeClass('print-'+p.status)}">${esc(printStatusLabel(p.status))}</span>
           </div>
         `).join('') : '<div class="ticket-print-empty">No prints yet</div>'}
+        ${t.status !== 'closed' ? `<div class="board-card-detail-actions"><span onclick="event.stopPropagation(); closeTicket(${t.id})" class="board-card-link board-card-close-link">Close ticket</span></div>` : ''}
       </div>
     </div>
   `;
@@ -280,6 +295,16 @@ function renderDetail(ticket) {
   }, 0);
   const printsTotal = ticket.print_count || ticket.prints.reduce((sum, p) => sum + (p.quantity || 1), 0);
   const pct = printsTotal > 0 ? Math.round(printsDone / printsTotal * 100) : 0;
+  const attrRows = [
+    ['Responsible', ticket.responsible],
+    ['Requester', ticket.requester],
+    ['Filament', ticket.filament],
+    ['Infill Density', ticket.infill_density],
+    ['Infill Pattern', ticket.infill_pattern],
+    ['Layer Height', ticket.layer_height],
+    ['Top/Bottom Fill', ticket.top_and_bottom_fill_pattern],
+  ].filter(([, value]) => value && String(value).trim());
+  const compactAttrHtml = attrRows.length ? `<div class="detail-header-attrs">${attrRows.map(([label, value]) => `<span class="detail-header-attr"><span class="detail-header-attr-label">${esc(label)}</span><span class="detail-header-attr-value">${esc(value)}</span></span>`).join('')}</div>` : '';
 
   pane.innerHTML = `
     <div class="detail-header">
@@ -301,15 +326,21 @@ function renderDetail(ticket) {
                  <option value="complete" ${ticket.status==='complete'?'selected':''}>Complete</option>
                </select>`}
         </div>
+        ${compactAttrHtml}
       </div>
       <div class="detail-actions">
         <button class="btn btn-sm" onclick="scanTicketForUpdates(${ticket.id})">🔄 Scan for updates</button>
         <button class="btn btn-sm" onclick="openEditTicketModal(${ticket.id})">Edit</button>
         <button class="btn btn-sm btn-ghost btn-danger" onclick="deleteTicket(${ticket.id})">Delete</button>
-        ${ticket.status !== 'closed' ? `<button class="btn btn-sm btn-primary" onclick="closeTicket(${ticket.id})">Close Ticket</button>` : ''}
+        ${ticket.status === 'closed' ? `<button class="btn btn-sm btn-primary" onclick="reopenTicket(${ticket.id})">Reopen Ticket</button>` : `<button class="btn btn-sm btn-primary" onclick="closeTicket(${ticket.id})">Close Ticket</button>`}
       </div>
     </div>
     <div class="detail-body">
+      <div class="detail-description-card">
+        <div class="detail-section-label">Description</div>
+        <div class="detail-description">${esc(ticket.description || 'No description provided.')}</div>
+      </div>
+
       ${ticket.notes ? `<div class="notes-block" onclick="editDetailTicketNotes(event, ${ticket.id})" title="Click to edit">${esc(ticket.notes)}</div>` : `<div class="notes-block notes-block-empty" onclick="editDetailTicketNotes(event, ${ticket.id})" title="Click to add notes">Add notes…</div>`}
 
       <div class="summary-bar">
@@ -684,6 +715,17 @@ async function closeTicket(ticketId) {
     </div>`;
   await loadTickets();
   toast('Ticket closed');
+}
+
+async function reopenTicket(ticketId) {
+  await api(`/tickets/${ticketId}`, { method: 'PATCH', body: { status: 'received' } });
+  if (activeTicketId === ticketId) {
+    const ticket = await api(`/tickets/${ticketId}`);
+    renderDetail(ticket);
+  }
+  await loadTickets();
+  await loadStats();
+  toast('Ticket reopened');
 }
 
 async function incrementCompleted(printId) {

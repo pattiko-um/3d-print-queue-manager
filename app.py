@@ -8,6 +8,7 @@ import json
 import sqlite3
 import shutil
 import subprocess
+import re
 from datetime import datetime
 from pathlib import Path
 from flask import Flask, request, jsonify, send_from_directory, g, Response, stream_with_context
@@ -170,6 +171,205 @@ def build_ticket_url(ticket_id):
     return f"https://teamdynamix.umich.edu/TDNext/Apps/46/Tickets/TicketDet.aspx?TicketID={ticket_id}"
 
 
+def find_ticket_data_file(directory):
+    """Locate a simple JSON metadata file beside the print files."""
+    directory_path = Path(directory)
+    if not directory_path.exists():
+        return None
+
+    for candidate in ("ticket.json", "metadata.json", "print.json", "request.json"):
+        path = directory_path / candidate
+        if path.exists() and path.is_file():
+            return path
+
+    json_files = sorted([p for p in directory_path.glob("*.json") if p.is_file()])
+    return json_files[0] if json_files else None
+
+
+def find_ticket_directory(ticket_id, print_root_dir=None):
+    """Locate a ticket directory by ticket id in the print root or archive folder."""
+    root_dir = Path(print_root_dir or PRINT_ROOT_DIR)
+    if not root_dir.exists():
+        return None
+
+    search_roots = [root_dir, root_dir / "archive"]
+    for base in search_roots:
+        if not base.exists():
+            continue
+        for subdir in sorted(base.iterdir()):
+            if not subdir.is_dir():
+                continue
+            match = re.match(r"^(\d+)\s*-\s*(.+)$", subdir.name.strip())
+            if match and int(match.group(1)) == int(ticket_id):
+                return subdir
+    return None
+
+
+def move_ticket_directory_for_ticket(ticket_id, target_status, print_root_dir=None):
+    """Move a ticket directory to or from the archive folder based on ticket status."""
+    root_dir = Path(print_root_dir or PRINT_ROOT_DIR)
+    if not root_dir.exists():
+        return None
+
+    current_dir = find_ticket_directory(ticket_id, print_root_dir=root_dir)
+    if not current_dir:
+        return None
+
+    archive_dir = root_dir / "archive"
+    archive_dir.mkdir(parents=True, exist_ok=True)
+
+    desired_parent = archive_dir if str(target_status).lower() == "closed" else root_dir
+    if current_dir.parent == desired_parent:
+        return current_dir
+
+    target_dir = desired_parent / current_dir.name
+    if target_dir.exists() and target_dir.resolve() != current_dir.resolve():
+        suffix = 1
+        while True:
+            candidate = desired_parent / f"{current_dir.name} ({suffix})"
+            if not candidate.exists():
+                target_dir = candidate
+                break
+            suffix += 1
+
+    current_dir.rename(target_dir)
+    return target_dir
+
+
+def get_print_quantity_from_metadata(metadata):
+    """Extract a positive print quantity from ticket metadata."""
+    if not isinstance(metadata, dict):
+        return 1
+
+    custom_attributes = metadata.get("custom_attributes") or metadata.get("customAttributes") or {}
+    if not isinstance(custom_attributes, dict):
+        custom_attributes = {}
+
+    raw_value = None
+    for key in ("number_of_prints",):
+        raw_value = metadata.get(key)
+        if raw_value not in (None, ""):
+            break
+        raw_value = custom_attributes.get(key)
+        if raw_value not in (None, ""):
+            break
+
+    if raw_value in (None, ""):
+        return 1
+
+    try:
+        quantity = int(raw_value)
+    except (TypeError, ValueError):
+        return 1
+
+    return quantity if quantity >= 1 else 1
+
+
+def load_ticket_metadata_from_json(metadata_path):
+    """Load ticket metadata from a simple JSON structure."""
+    if not metadata_path:
+        return {}
+
+    try:
+        with open(metadata_path, "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+    except Exception:
+        return {}
+
+    if not isinstance(payload, dict):
+        return {}
+
+    custom_attributes = payload.get("custom_attributes") or payload.get("customAttributes") or {}
+    if not isinstance(custom_attributes, dict):
+        custom_attributes = {}
+
+    def pick(*keys):
+        for key in keys:
+            value = payload.get(key)
+            if value not in (None, ""):
+                return value
+        for key in keys:
+            value = custom_attributes.get(key)
+            if value not in (None, ""):
+                return value
+        return ""
+
+    return {
+        "request_id": payload.get("request_id") or payload.get("requestId"),
+        "title": payload.get("title") or "",
+        "requestor": payload.get("requestor") or payload.get("requestorFullName") or payload.get("requestorEmail") or "",
+        "responsible": payload.get("responsible") or "",
+        "description": payload.get("description") or "",
+        "filament": pick("filament", "filamenttype_3d_printing"),
+        "infill_density": pick("infill_density"),
+        "infill_pattern": pick("infill_pattern"),
+        "layer_height": pick("layer_height"),
+        "top_and_bottom_fill_pattern": pick("top_and_bottom_fill_pattern"),
+        "number_of_prints": get_print_quantity_from_metadata(payload),
+    }
+
+
+def normalize_prusaslicer_value(value):
+    """Normalize user-facing values into PrusaSlicer-compatible config tokens."""
+    if value is None:
+        return ""
+
+    text = str(value).strip()
+    if not text:
+        return ""
+
+    text = text.replace("(default)", "").replace("Default", "")
+    text = re.sub(r"[^a-zA-Z0-9]+", "_", text).strip("_").lower()
+    return text
+
+
+def write_prusaslicer_custom_config(default_config_path, ticket_settings, output_path):
+    """Create a temporary PrusaSlicer config by overriding selected values in the default config."""
+    default_path = Path(default_config_path)
+    if not default_path.exists():
+        return None
+
+    try:
+        with open(default_path, "r", encoding="utf-8") as fh:
+            content = fh.read()
+
+        settings = {}
+        if ticket_settings.get("filament"):
+            settings["filament_type"] = str(ticket_settings["filament"])
+        if ticket_settings.get("infill_density"):
+            try:
+                density = float(ticket_settings["infill_density"])
+                if density >= 1:
+                    density = density / 100.0
+                settings["fill_density"] = str(round(density, 3))
+            except (TypeError, ValueError):
+                pass
+        if ticket_settings.get("infill_pattern"):
+            settings["fill_pattern"] = normalize_prusaslicer_value(ticket_settings["infill_pattern"])
+        if ticket_settings.get("layer_height"):
+            settings["layer_height"] = str(ticket_settings["layer_height"])
+        if ticket_settings.get("top_and_bottom_fill_pattern"):
+            pattern = normalize_prusaslicer_value(ticket_settings["top_and_bottom_fill_pattern"])
+            settings["top_fill_pattern"] = pattern
+            settings["bottom_fill_pattern"] = pattern
+
+        for key, value in settings.items():
+            pattern = re.compile(rf"(?m)^{re.escape(key)}\s*=.*$")
+            if pattern.search(content):
+                content = pattern.sub(f"{key} = {value}", content)
+            else:
+                content = content.rstrip() + f"\n{key} = {value}\n"
+
+        output = Path(output_path)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with open(output, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        return str(output)
+    except Exception as exc:
+        print(f"Warning: failed to write PrusaSlicer config: {exc}")
+        return None
+
+
 def scan_print_root_directory():
     """
     Scan PRINT_ROOT_DIR for subdirectories matching pattern: <ticket_id> - <username>
@@ -187,13 +387,14 @@ def scan_print_root_directory():
         
         # Parse directory name: "<ticket_id> - <username>"
         # More flexible pattern to handle varying spacing
-        match = re.match(r"^(\d+)\s*-\s*(.+)$", subdir.name.strip())
+        match = re.match(r"^(\d+)\s*-\s*(.+)\s\((.+)\)$", subdir.name.strip())
 
         if not match:
             continue
         
         ticket_id = int(match.group(1))
-        username = match.group(2).strip()
+        title = match.group(2).strip()
+        username = match.group(3).strip()
         
         # Find all STL, STP, and 3MF files in this subdirectory
         files = sorted([f for f in subdir.glob("*") if f.is_file() and f.suffix.lower() in ('.stl', '.stp', '.3mf', '.bgcode')])
@@ -201,6 +402,7 @@ def scan_print_root_directory():
         if files:
             results.append({
                 "ticket_id": ticket_id,
+                "title": title,
                 "username": username,
                 "directory": str(subdir),
                 "stl_files": [str(f) for f in files],
@@ -315,6 +517,10 @@ def update_ticket(tid):
     updates = {k: v for k, v in data.items() if k in allowed}
     if not updates:
         return jsonify({"error": "nothing to update"}), 400
+
+    current_ticket = row_to_dict(db.execute("SELECT id, external_ticket_id, status FROM tickets WHERE id=?", (tid,)).fetchone())
+    if not current_ticket:
+        return jsonify({"error": "not found"}), 404
     # Accept a few frontend status aliases and map them to canonical DB values
     status_aliases = {
         "awaiting_filament": "awaiting_input",
@@ -335,6 +541,14 @@ def update_ticket(tid):
     set_clause = ", ".join(f"{k}=?" for k in updates)
     db.execute(f"UPDATE tickets SET {set_clause} WHERE id=?", (*updates.values(), tid))
     db.commit()
+
+    if "status" in updates:
+        target_status = updates["status"]
+        try:
+            move_ticket_directory_for_ticket(current_ticket.get("external_ticket_id") or tid, target_status)
+        except Exception as exc:
+            print(f"Warning: failed to move ticket directory for ticket {tid}: {exc}")
+
     ticket = ticket_with_prints(db, tid)
     if not ticket:
         return jsonify({"error": "not found"}), 404
@@ -381,6 +595,7 @@ def import_from_directory():
 
         for item in scanned:
             ticket_id = item["ticket_id"]
+            ticket_title = item["title"]
             username = item["username"]
             stl_files = item["stl_files"]
             ts = now_iso()
@@ -397,12 +612,32 @@ def import_from_directory():
                 yield emit({"type": "ticket", "ticket_id": ticket_id, "status": "skipped"})
                 continue
 
-            title = f"TDX #{ticket_id} - {username}" if username else f"TDX #{ticket_id}"
-            ticket_url = build_ticket_url(ticket_id)
+            ticket_metadata_path = find_ticket_data_file(item["directory"])
+            ticket_metadata = load_ticket_metadata_from_json(ticket_metadata_path) if ticket_metadata_path else {}
+
+            title = ticket_metadata.get("title") or (f"TDX #{ticket_id} - {ticket_title}" if ticket_title else f"TDX #{ticket_id}")
+            requester = ticket_metadata.get("requestor") or username
+            responsible = ticket_metadata.get("responsible") or ""
+            description = ticket_metadata.get("description") or ""
+            filament = ticket_metadata.get("filament") or ""
+            infill_density = ticket_metadata.get("infill_density") or ""
+            infill_pattern = ticket_metadata.get("infill_pattern") or ""
+            layer_height = ticket_metadata.get("layer_height") or ""
+            top_and_bottom_fill_pattern = ticket_metadata.get("top_and_bottom_fill_pattern") or ""
+            print_quantity = get_print_quantity_from_metadata(ticket_metadata)
+
+            external_ticket_id = ticket_id
+            try:
+                external_ticket_id = int(ticket_metadata.get("request_id") or ticket_id)
+            except (TypeError, ValueError):
+                external_ticket_id = ticket_id
+            ticket_url = build_ticket_url(external_ticket_id) if external_ticket_id else None
+
             db.execute(
-                "INSERT INTO tickets (id, title, requester, username, external_ticket_id, ticket_url, status, created_at, updated_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?)",
-                (ticket_id, title, username, username, ticket_id, ticket_url, "received", ts, ts)
+                "INSERT INTO tickets (id, title, requester, username, external_ticket_id, ticket_url, status, created_at, updated_at, responsible, description, filament, infill_density, infill_pattern, layer_height, top_and_bottom_fill_pattern) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (ticket_id, title, requester, username, external_ticket_id, ticket_url, "received", ts, ts,
+                 responsible, description, filament, infill_density, infill_pattern, layer_height, top_and_bottom_fill_pattern)
             )
             db.commit()
             ticket_row_id = ticket_id
@@ -423,8 +658,8 @@ def import_from_directory():
                          has_overhangs, overhang_area_mm2, support_vol_mm3,
                          layer_count, filament_length_m, filament_mass_g,
                          time_minutes, time_formatted, config_json, issues_json, parse_error,
-                         created_at, updated_at)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                         quantity, quantity_completed, created_at, updated_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         ticket_row_id, filename, stl_path, "to_do",
                         analysis.get("size_x_mm"), analysis.get("size_y_mm"), analysis.get("size_z_mm"),
@@ -436,6 +671,7 @@ def import_from_directory():
                         json.dumps(analysis.get("config")) if analysis.get("config") else None,
                         json.dumps(analysis.get("issues")) if analysis.get("issues") else None,
                         error,
+                        print_quantity, 0,
                         ts, ts,
                     ),
                 )
@@ -669,9 +905,12 @@ def reanalyze_print(pid):
 
 @app.route("/api/prints/<int:pid>/open-in-prusaslicer", methods=["POST"])
 def open_in_prusaslicer(pid):
-    """Open the print file in PrusaSlicer."""
+    """Open the print file in PrusaSlicer using the ticket's custom settings when available."""
     db = get_db()
-    p = row_to_dict(db.execute("SELECT filepath FROM prints WHERE id=?", (pid,)).fetchone())
+    p = row_to_dict(db.execute(
+        "SELECT p.filepath, p.ticket_id, t.filament, t.infill_density, t.infill_pattern, t.layer_height, t.top_and_bottom_fill_pattern FROM prints p JOIN tickets t ON p.ticket_id = t.id WHERE p.id=?",
+        (pid,)
+    ).fetchone())
     if not p:
         return jsonify({"error": "not found"}), 404
     
@@ -683,9 +922,26 @@ def open_in_prusaslicer(pid):
         return jsonify({"error": "PrusaSlicer path not configured"}), 500
     
     try:
-        # Launch PrusaSlicer with the file; if a local default.ini config exists, load it
-        config_path = str(BASE_DIR / "prusa_configs" / "default.ini")
-        if os.path.exists(config_path):
+        default_config_path = str(BASE_DIR / "prusa_configs" / "default.ini")
+        config_path = default_config_path if os.path.exists(default_config_path) else None
+
+        ticket_settings = {
+            "filament": p.get("filament") or "",
+            "infill_density": p.get("infill_density") or "",
+            "infill_pattern": p.get("infill_pattern") or "",
+            "layer_height": p.get("layer_height") or "",
+            "top_and_bottom_fill_pattern": p.get("top_and_bottom_fill_pattern") or "",
+        }
+
+        if config_path and any(ticket_settings.values()):
+            import tempfile
+            fd, temp_config_path = tempfile.mkstemp(prefix=f"printqueue_{p.get('ticket_id')}_", suffix=".ini", dir=tempfile.gettempdir())
+            os.close(fd)
+            custom_config_path = write_prusaslicer_custom_config(config_path, ticket_settings, temp_config_path)
+            if custom_config_path:
+                config_path = custom_config_path
+
+        if config_path and os.path.exists(config_path):
             subprocess.Popen([PRUSA_SLICER_PATH, '--load', config_path, filepath])
         else:
             subprocess.Popen([PRUSA_SLICER_PATH, filepath])
