@@ -306,6 +306,20 @@ def load_ticket_metadata_from_json(metadata_path):
     }
 
 
+def normalize_prusaslicer_value(value):
+    """Normalize user-facing values into PrusaSlicer-compatible config tokens."""
+    if value is None:
+        return ""
+
+    text = str(value).strip()
+    if not text:
+        return ""
+
+    text = text.replace("(default)", "").replace("Default", "")
+    text = re.sub(r"[^a-zA-Z0-9]+", "_", text).strip("_").lower()
+    return text
+
+
 def write_prusaslicer_custom_config(default_config_path, ticket_settings, output_path):
     """Create a temporary PrusaSlicer config by overriding selected values in the default config."""
     default_path = Path(default_config_path)
@@ -328,11 +342,11 @@ def write_prusaslicer_custom_config(default_config_path, ticket_settings, output
             except (TypeError, ValueError):
                 pass
         if ticket_settings.get("infill_pattern"):
-            settings["fill_pattern"] = str(ticket_settings["infill_pattern"]).strip().lower().replace(" ", "_")
+            settings["fill_pattern"] = normalize_prusaslicer_value(ticket_settings["infill_pattern"])
         if ticket_settings.get("layer_height"):
             settings["layer_height"] = str(ticket_settings["layer_height"])
         if ticket_settings.get("top_and_bottom_fill_pattern"):
-            pattern = str(ticket_settings["top_and_bottom_fill_pattern"]).strip().lower().replace(" ", "_")
+            pattern = normalize_prusaslicer_value(ticket_settings["top_and_bottom_fill_pattern"])
             settings["top_fill_pattern"] = pattern
             settings["bottom_fill_pattern"] = pattern
 
