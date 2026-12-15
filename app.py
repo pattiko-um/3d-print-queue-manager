@@ -143,25 +143,63 @@ def ticket_with_prints(db, ticket_id):
     return ticket
 
 
-def scan_and_analyze_stl(filepath_str):
-    """Import estimator lazily so the server starts even if numpy is missing."""
+def _run_estimator(filepath_str, ext, config_path):
+    """Import estimators lazily so the server starts even if numpy is missing."""
+    if ext in (".3mf", ".stp"):
+        from estimators.three_mf_estimator import analyze_3mf_with_prusaslicer
+        return analyze_3mf_with_prusaslicer(filepath_str, PRUSA_SLICER_PATH, config_path)
+    if ext == ".stl":
+        from estimators.stl_estimator import analyze_stl_with_prusaslicer
+        return analyze_stl_with_prusaslicer(filepath_str, PRUSA_SLICER_PATH, config_path)
+    return {"error": f"Unsupported file type: {ext}"}
+
+
+def _sliced_ok(result):
+    return not result.get("error") and (result.get("config") or {}).get("method") == "PrusaSlicer G-code generation"
+
+
+def get_ticket_slicer_settings(db, ticket_id):
+    """The ticket's requested slicer settings, in the shape write_prusaslicer_custom_config takes."""
+    row = db.execute(
+        "SELECT filament, infill_density, infill_pattern, layer_height, top_and_bottom_fill_pattern FROM tickets WHERE id=?",
+        (ticket_id,),
+    ).fetchone()
+    return {k: (row[k] or "") for k in row.keys()} if row else {}
+
+
+def scan_and_analyze_stl(filepath_str, ticket_settings=None):
+    """Estimate a model file, slicing with the ticket's settings when it has any."""
     try:
         ext = Path(filepath_str).suffix.lower()
-        if ext == ".3mf":
-            from estimators.three_mf_estimator import analyze_3mf_with_prusaslicer
-            return analyze_3mf_with_prusaslicer(filepath_str, PRUSA_SLICER_PATH, str(BASE_DIR / "prusa_configs" / "default.ini"))
-
-        from estimators.stl_estimator import analyze_stl_with_prusaslicer, analyze_stl
-        if ext == ".stl":
-            return analyze_stl_with_prusaslicer(filepath_str, PRUSA_SLICER_PATH)
-        if ext == ".stp":
-            from estimators.three_mf_estimator import analyze_3mf_with_prusaslicer
-            return analyze_3mf_with_prusaslicer(filepath_str, PRUSA_SLICER_PATH, str(BASE_DIR / "prusa_configs" / "default.ini"))
         if ext == ".bgcode":
+            # Already sliced: the file carries its own estimates.
             from estimators.bgcode_estimator import parse_bgcode
             return parse_bgcode(filepath_str)
 
-        return {"error": f"Unsupported file type: {ext}"}
+        default_config = str(BASE_DIR / "prusa_configs" / "default.ini")
+        applied = {k: v for k, v in (ticket_settings or {}).items() if v}
+        if not applied:
+            return _run_estimator(filepath_str, ext, default_config)
+
+        import tempfile
+        fd, ticket_config = tempfile.mkstemp(prefix="printqueue_estimate_", suffix=".ini")
+        os.close(fd)
+        try:
+            if write_prusaslicer_custom_config(default_config, applied, ticket_config):
+                result = _run_estimator(filepath_str, ext, ticket_config)
+                if _sliced_ok(result):
+                    result["config"]["ticket_settings"] = applied
+                    return result
+                print(f"Warning: slicing {filepath_str} with ticket settings {applied} failed; retrying with defaults")
+        finally:
+            os.unlink(ticket_config)
+
+        # A ticket value PrusaSlicer rejects (e.g. an unknown infill pattern)
+        # shouldn't cost us the slicer estimate entirely.
+        result = _run_estimator(filepath_str, ext, default_config)
+        if result.get("config") is not None:
+            result["config"]["ticket_settings_ignored"] = applied
+        return result
     except ImportError as e:
         return {"error": f"estimator unavailable: {e}"}
 
@@ -323,6 +361,32 @@ def normalize_prusaslicer_value(value):
     return text
 
 
+# g/cm³, used so PrusaSlicer's filament mass matches the ticket's material.
+FILAMENT_DENSITIES = {
+    "PLA": 1.24,
+    "PETG": 1.27,
+    "ABS": 1.04,
+    "ASA": 1.07,
+    "TPU": 1.21,
+    "PC": 1.20,
+}
+
+
+def canonical_filament_type(value):
+    """Map free-text filament like 'PETG (Black)' to a known type, or None."""
+    words = re.findall(r"[A-Z]+", str(value or "").upper())
+    for word in words:
+        if word in FILAMENT_DENSITIES:
+            return word
+    return None
+
+
+def parse_leading_number(value):
+    """Parse '15%', '0.2 mm' or 20 into a float; None if there is no number."""
+    match = re.search(r"\d+(?:\.\d+)?|\.\d+", str(value if value is not None else ""))
+    return float(match.group(0)) if match else None
+
+
 def write_prusaslicer_custom_config(default_config_path, ticket_settings, output_path):
     """Create a temporary PrusaSlicer config by overriding selected values in the default config."""
     default_path = Path(default_config_path)
@@ -334,20 +398,21 @@ def write_prusaslicer_custom_config(default_config_path, ticket_settings, output
             content = fh.read()
 
         settings = {}
-        if ticket_settings.get("filament"):
-            settings["filament_type"] = str(ticket_settings["filament"])
-        if ticket_settings.get("infill_density"):
-            try:
-                density = float(ticket_settings["infill_density"])
-                if density >= 1:
-                    density = density / 100.0
-                settings["fill_density"] = str(round(density, 3))
-            except (TypeError, ValueError):
-                pass
+        filament = canonical_filament_type(ticket_settings.get("filament"))
+        if filament:
+            # Only known types: PrusaSlicer may reject free text like "PLA (Black)".
+            settings["filament_type"] = filament
+            settings["filament_density"] = str(FILAMENT_DENSITIES[filament])
+        density = parse_leading_number(ticket_settings.get("infill_density"))
+        if density is not None:
+            if density >= 1:
+                density = density / 100.0
+            settings["fill_density"] = str(round(density, 3))
         if ticket_settings.get("infill_pattern"):
             settings["fill_pattern"] = normalize_prusaslicer_value(ticket_settings["infill_pattern"])
-        if ticket_settings.get("layer_height"):
-            settings["layer_height"] = str(ticket_settings["layer_height"])
+        layer_height = parse_leading_number(ticket_settings.get("layer_height"))
+        if layer_height:
+            settings["layer_height"] = str(layer_height)
         if ticket_settings.get("top_and_bottom_fill_pattern"):
             pattern = normalize_prusaslicer_value(ticket_settings["top_and_bottom_fill_pattern"])
             settings["top_fill_pattern"] = pattern
@@ -642,13 +707,14 @@ def import_from_directory():
             db.commit()
             ticket_row_id = ticket_id
             result["created_tickets"] += 1
+            ticket_slicer_settings = get_ticket_slicer_settings(db, ticket_row_id)
 
             for stl_path in stl_files:
                 filename = Path(stl_path).name
                 result["files_processed"].append({"filename": filename, "status": "processing", "path": stl_path, "ticket_id": ticket_id})
                 yield emit({"type": "file", "ticket_id": ticket_id, "filename": filename, "status": "processing"})
 
-                analysis = scan_and_analyze_stl(stl_path)
+                analysis = scan_and_analyze_stl(stl_path, ticket_slicer_settings)
                 error = analysis.get("error")
 
                 db.execute(
@@ -718,7 +784,7 @@ def add_print(tid):
         return jsonify({"error": f"file not found: {filepath}"}), 404
     
     # Analyze model file
-    result = scan_and_analyze_stl(filepath)
+    result = scan_and_analyze_stl(filepath, get_ticket_slicer_settings(db, tid))
     error = result.get("error")
     ts = now_iso()
     filename = filepath_obj.name
@@ -880,7 +946,7 @@ def reanalyze_print(pid):
     if not p:
         return jsonify({"error": "not found"}), 404
 
-    result = scan_and_analyze_stl(p["filepath"])
+    result = scan_and_analyze_stl(p["filepath"], get_ticket_slicer_settings(db, p["ticket_id"]))
     error = result.get("error")
     ts = now_iso()
     db.execute("""UPDATE prints SET
@@ -984,6 +1050,8 @@ def scan_ticket_for_updates(tid):
     
     if not ticket_dir:
         return jsonify({"error": "ticket directory not found"}), 404
+
+    ticket_slicer_settings = get_ticket_slicer_settings(db, tid)
     
     # List files in directory
     stl_files = sorted([f for f in ticket_dir.glob("*") if f.is_file() and f.suffix.lower() in ('.stl', '.stp', '.3mf', 'bgcode')])
@@ -1012,7 +1080,7 @@ def scan_ticket_for_updates(tid):
             
             if file_mtime > db_mtime_ts:
                 # File has been updated - rescan it
-                analysis = scan_and_analyze_stl(str(filepath))
+                analysis = scan_and_analyze_stl(str(filepath), ticket_slicer_settings)
                 error = analysis.get("error")
                 
                 db.execute("""UPDATE prints SET
@@ -1037,7 +1105,7 @@ def scan_ticket_for_updates(tid):
                     result["errors"].append({"file": filename, "error": error})
         else:
             # New file - add as print
-            analysis = scan_and_analyze_stl(str(filepath))
+            analysis = scan_and_analyze_stl(str(filepath), ticket_slicer_settings)
             error = analysis.get("error")
             
             db.execute(
