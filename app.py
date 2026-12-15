@@ -1054,7 +1054,7 @@ def scan_ticket_for_updates(tid):
     ticket_slicer_settings = get_ticket_slicer_settings(db, tid)
     
     # List files in directory
-    stl_files = sorted([f for f in ticket_dir.glob("*") if f.is_file() and f.suffix.lower() in ('.stl', '.stp', '.3mf', 'bgcode')])
+    stl_files = sorted([f for f in ticket_dir.glob("*") if f.is_file() and f.suffix.lower() in ('.stl', '.stp', '.3mf', '.bgcode')])
     disk_files = {f.name: f for f in stl_files}
     
     # Get existing prints
