@@ -76,25 +76,35 @@ FLASK_DEBUG=1 python app.py
 pytest
 ```
 
+Most tests run against real tickets in `tests/data/` (one folder per ticket, laid out like `PRINT_ROOT_DIR`, each with a `ticket-data.json`). That folder is gitignored because it holds real ticket data, so tests that need it are skipped when it's missing. Tests marked `slicer` also need PrusaSlicer at `PRUSA_SLICER_PATH`, and are skipped without it.
+
 ## Project Structure
 
 ```
 .
-├── app.py                 # Flask app
+├── app.py                 # Entry point: python app.py
 ├── index.html             # Frontend entry
 ├── requirements.txt       # Python dependencies
+├── printqueue/            # The Flask app
+│   ├── __init__.py        # create_app(): config from .env, routes
+│   ├── tickets.py         # Ticket routes, folder import, scan for updates, stats
+│   ├── prints.py          # Print routes: quantities, re-analyze, open in PrusaSlicer
+│   ├── database.py        # SQLite connection, saving estimates, ticket totals
+│   ├── slicer.py          # Estimates, and PrusaSlicer config from ticket settings
+│   └── ticket_files.py    # Ticket folders, archive/, ticket-data.json
+├── estimators/            # STL / 3MF / STP / .bgcode estimators (PrusaSlicer CLI)
 ├── db/
 │   ├── init_db.py         # Migration runner
 │   ├── printqueue.db      # SQLite database (created on first run)
 │   └── migrations/        # SQL migration files
-│       └── 0001_initial.sql
 ├── prusa_configs/
 │   └── default.ini        # PrusaSlicer config
 ├── static/
 │   ├── app.js
 │   └── style.css
-├── stl_files/             # Drop .stl/.3mf/.stp files here to import
-└── README.md
+└── tests/
+    ├── conftest.py        # Fixtures over tests/data
+    └── data/              # Real ticket folders (gitignored)
 ```
 
 ## Features

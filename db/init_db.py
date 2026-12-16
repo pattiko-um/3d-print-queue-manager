@@ -3,12 +3,15 @@ import sqlite3
 from datetime import datetime
 
 
-def init_db(db_path, base_dir=None):
+MIGRATIONS_DIR = Path(__file__).parent / "migrations"
+
+
+def init_db(db_path):
     """Initialize the SQLite database and run any unapplied SQL migrations.
 
     Args:
-        db_path (str or Path): Path to the SQLite database file.
-        base_dir (str or Path): Project base directory (optional, unused currently).
+        db_path (str or Path): Path to the SQLite database file. Migrations are
+            always read from db/migrations, wherever the database lives.
     """
     db_path = Path(db_path)
     db_dir = db_path.parent
@@ -30,7 +33,7 @@ def init_db(db_path, base_dir=None):
     conn.commit()
 
     # Discover migrations
-    migrations_dir = db_dir / "migrations"
+    migrations_dir = MIGRATIONS_DIR
     if not migrations_dir.exists():
         # Nothing to run
         conn.close()
