@@ -682,8 +682,9 @@ async function reanalyzePrint(id) {
 
 async function openInPrusaSlicer(id) {
   try {
-    await api(`/prints/${id}/open-in-prusaslicer`, { method: 'POST' });
-    toast('Opened in PrusaSlicer');
+    const res = await api(`/prints/${id}/open-in-prusaslicer`, { method: 'POST' });
+    if (res.warning) toast(`Opened in PrusaSlicer, but filament not set: ${res.warning}`, 'error');
+    else toast(res.message);
   } catch (e) {
     toast('Failed to open in PrusaSlicer', 'error');
   }

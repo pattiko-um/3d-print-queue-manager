@@ -137,10 +137,16 @@ def open_in_prusaslicer(pid):
         return jsonify({"error": "PrusaSlicer path not configured"}), 500
 
     # Left on disk: PrusaSlicer reads it after this request returns.
-    config_path = write_ticket_config(ticket_slicer_settings(db, p["ticket_id"]), prefix=f"printqueue_{p['ticket_id']}_")
+    config_path, notes = write_ticket_config(ticket_slicer_settings(db, p["ticket_id"]), prefix=f"printqueue_{p['ticket_id']}_")
     config_path = config_path or current_app.config["SLICER_CONFIG"]
     try:
         subprocess.Popen([str(slicer), "--load", str(config_path), p["filepath"]])
     except OSError as exc:
         return jsonify({"error": f"Failed to open PrusaSlicer: {exc}"}), 500
-    return jsonify({"message": "Opened in PrusaSlicer"})
+
+    response = {"message": "Opened in PrusaSlicer", "config_path": str(config_path)}
+    if notes.get("filament_profile"):
+        response["message"] += f" with {notes['filament_profile']}"
+    if notes.get("filament_profile_missing"):
+        response["warning"] = notes["filament_profile_missing"]
+    return jsonify(response)

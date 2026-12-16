@@ -1,12 +1,19 @@
 """The HTTP API, driven over a copy of the real tickets in tests/data."""
 
+import json
 import os
 import shutil
+import tempfile
 import time
+from unittest import mock
 
 import pytest
 
 from conftest import run_import, ticket_id, ticket_json
+from printqueue import BASE_DIR
+from printqueue.slicer import read_config
+
+DEFAULT_CONFIG = BASE_DIR / "prusa_configs" / "default.ini"
 
 
 def get_ticket(client, tid):
@@ -265,3 +272,65 @@ def test_reanalyze_with_slicer(make_app, stl_ticket):
     updated = print_named(client.post(f"/api/prints/{p['id']}/reanalyze").get_json(), p["filename"])
     assert updated["config"]["method"] == "PrusaSlicer G-code generation"
     assert updated["time_minutes"] < p["time_minutes"]  # the fallback overestimates
+
+
+# ---------------------------------------------------------------------------
+# Open in PrusaSlicer
+# ---------------------------------------------------------------------------
+
+def open_in_prusaslicer(client, ticket_dir):
+    """Run the open route with PrusaSlicer's launch captured. Returns (response, config, argv)."""
+    pid = get_ticket(client, ticket_id(ticket_dir))["prints"][0]["id"]
+    with mock.patch("printqueue.prints.subprocess.Popen") as popen:
+        response = client.post(f"/api/prints/{pid}/open-in-prusaslicer")
+    body = response.get_json()
+    if response.status_code != 200:
+        return body, None, None
+    config = read_config(body["config_path"])
+    if body["config_path"].startswith(tempfile.gettempdir()):
+        os.unlink(body["config_path"])
+    return body, config, popen.call_args.args[0]
+
+
+def set_ticket_filament(ticket_dir, filament):
+    path = ticket_dir / "ticket-data.json"
+    data = json.loads(path.read_text())
+    data["custom_attributes"]["filament_type_3d_printing"] = filament
+    path.write_text(json.dumps(data))
+
+
+@pytest.mark.slicer
+def test_open_selects_the_generic_filament_profile(make_app, stl_ticket):
+    set_ticket_filament(stl_ticket, "PETG")
+    client = make_app(slicer=True).test_client()
+    run_import(client)
+
+    body, config, argv = open_in_prusaslicer(client, stl_ticket)
+
+    assert "warning" not in body
+    assert config["filament_settings_id"].startswith('"Generic PETG @')
+    assert config["filament_type"] == "PETG"
+    assert config["filament_density"] == "1.27"
+    assert body["message"] == f"Opened in PrusaSlicer with {config['filament_settings_id'].strip(chr(34))}"
+    # The ticket's other settings and the default config's customizations come along.
+    assert config["layer_height"] == str(ticket_json(stl_ticket)["custom_attributes"]["layer_height"])
+    assert config["support_material"] == read_config(DEFAULT_CONFIG)["support_material"]
+    assert argv[1:3] == ["--load", body["config_path"]]
+
+
+@pytest.mark.slicer
+def test_open_warns_when_there_is_no_generic_profile(make_app, stl_ticket):
+    set_ticket_filament(stl_ticket, "PC")
+    client = make_app(slicer=True).test_client()
+    run_import(client)
+
+    body, config, _ = open_in_prusaslicer(client, stl_ticket)
+
+    assert "Generic PC" in body["warning"]
+    assert config["filament_type"] == "PC"
+
+
+def test_open_needs_prusaslicer(client, stl_ticket):
+    run_import(client)
+    body, _, _ = open_in_prusaslicer(client, stl_ticket)
+    assert body == {"error": "PrusaSlicer path not configured"}

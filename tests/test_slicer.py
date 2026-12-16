@@ -10,7 +10,8 @@ from estimators.three_mf_estimator import _parse_model_info
 from printqueue import BASE_DIR
 from printqueue.slicer import (
     canonical_filament_type, estimate_print, normalize_prusaslicer_value,
-    parse_leading_number, slicer_overrides, write_prusaslicer_custom_config,
+    parse_leading_number, read_config, slicer_overrides, ticket_config_overrides,
+    write_prusaslicer_custom_config,
 )
 
 DEFAULT_CONFIG = BASE_DIR / "prusa_configs" / "default.ini"
@@ -66,17 +67,61 @@ def test_overrides_ignore_unknown_filament():
 
 
 def test_custom_config_replaces_default_values(tmp_path):
-    out = write_prusaslicer_custom_config(DEFAULT_CONFIG, {"infill_density": "20%", "filament": "PETG"}, tmp_path / "c.ini")
-    content = (tmp_path / "c.ini").read_text()
-    assert out == str(tmp_path / "c.ini")
-    assert "fill_density = 0.2\n" in content
-    assert "filament_type = PETG\n" in content
-    assert "filament_density = 1.27\n" in content
-    assert content.count("\nfill_density =") == 1
+    overrides = {"fill_density": "0.2", "start_filament_gcode": r'"M104 S250\nG28 ; home\\all"'}
+    out = write_prusaslicer_custom_config(DEFAULT_CONFIG, overrides, tmp_path / "c.ini")
+    config = read_config(out)
+    assert config["fill_density"] == "0.2"
+    assert config["start_filament_gcode"] == overrides["start_filament_gcode"]  # backslashes intact
+    assert (tmp_path / "c.ini").read_text().count("\nfill_density =") == 1
 
 
 def test_custom_config_missing_default(tmp_path):
     assert write_prusaslicer_custom_config(tmp_path / "missing.ini", {}, tmp_path / "c.ini") is None
+
+
+def test_without_slicer_filament_only_sets_type_and_density(make_app):
+    with make_app().app_context():
+        overrides, notes = ticket_config_overrides({"filament": "PETG"})
+    assert overrides == {"filament_type": "PETG", "filament_density": "1.27"}
+    assert notes == {"filament_profile_missing": "PrusaSlicer path not configured"}
+
+
+# ---------------------------------------------------------------------------
+# "Generic <filament>" profiles (need PrusaSlicer)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.slicer
+def test_generic_profile_replaces_the_filament_settings(make_app):
+    default = read_config(DEFAULT_CONFIG)
+    with make_app(slicer=True).app_context():
+        overrides, notes = ticket_config_overrides({"filament": "PETG (Black)", "infill_density": "20%"})
+
+    profile = default["filament_settings_id"].strip('"').replace("PLA", "PETG")
+    assert notes == {"filament_profile": profile}
+    assert overrides["filament_settings_id"] == f'"{profile}"'
+    assert overrides["filament_type"] == "PETG"
+    assert overrides["temperature"] != default["temperature"]
+    assert overrides["fill_density"] == "0.2"
+    # Only filament settings change; the default's print and printer settings stay.
+    assert "support_material" not in overrides
+    assert "print_settings_id" not in overrides
+
+
+@pytest.mark.slicer
+def test_default_filament_needs_no_changes(make_app):
+    with make_app(slicer=True).app_context():
+        overrides, notes = ticket_config_overrides({"filament": "PLA"})
+    assert overrides == {}
+    assert notes["filament_profile"] == read_config(DEFAULT_CONFIG)["filament_settings_id"].strip('"')
+
+
+@pytest.mark.slicer
+def test_missing_generic_profile_falls_back_to_type_and_density(make_app):
+    # PrusaSlicer has no Generic PC profile for this printer.
+    with make_app(slicer=True).app_context():
+        overrides, notes = ticket_config_overrides({"filament": "PC"})
+    assert overrides == {"filament_type": "PC", "filament_density": "1.2"}
+    assert "Generic PC" in notes["filament_profile_missing"]
 
 
 # ---------------------------------------------------------------------------
@@ -109,6 +154,18 @@ def test_stl_sliced_with_ticket_settings(make_app, stl_ticket):
     assert coarse["config"]["ticket_settings"]["layer_height"] == "0.35"
     assert fine["layer_count"] > default["layer_count"] > coarse["layer_count"]
     assert fine["time_minutes"] > coarse["time_minutes"]
+
+
+
+@pytest.mark.slicer
+def test_estimate_uses_the_generic_profile(make_app, stl_ticket):
+    stl = min(stl_ticket.glob("*.stl"), key=lambda p: p.stat().st_size)
+    with make_app(slicer=True).app_context():
+        pla = estimate_print(stl, {"filament": "PLA"})
+        petg = estimate_print(stl, {"filament": "PETG"})
+    assert petg["config"]["filament_profile"].startswith("Generic PETG")
+    # Same model, same volume: the weight follows the profiles' densities.
+    assert petg["filament_mass_g"] / pla["filament_mass_g"] == pytest.approx(1.27 / 1.24, rel=0.02)
 
 
 @pytest.mark.slicer

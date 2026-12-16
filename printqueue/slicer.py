@@ -1,7 +1,9 @@
 """Print estimates, and the PrusaSlicer config built from a ticket's requested settings."""
 
+import functools
 import os
 import re
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -78,16 +80,28 @@ def slicer_overrides(ticket_settings):
     return overrides
 
 
-def write_prusaslicer_custom_config(default_config_path, ticket_settings, output_path):
-    """Write the default config with the ticket's settings applied. Returns the path, or None on failure."""
+def read_config(path):
+    """A PrusaSlicer .ini as {key: raw value}."""
+    config = {}
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        key, sep, value = line.partition("=")
+        if sep and not line.startswith("#"):
+            config[key.strip()] = value.strip()
+    return config
+
+
+def write_prusaslicer_custom_config(default_config_path, overrides, output_path):
+    """Write the default config with `overrides` applied. Returns the path, or None on failure."""
     try:
         content = Path(default_config_path).read_text(encoding="utf-8")
-        for key, value in slicer_overrides(ticket_settings).items():
+        for key, value in overrides.items():
             line = re.compile(rf"(?m)^{re.escape(key)}\s*=.*$")
+            new_line = f"{key} = {value}"
             if line.search(content):
-                content = line.sub(f"{key} = {value}", content)
+                # A function, so backslashes in values (G-code's \n) aren't read as escapes.
+                content = line.sub(lambda _: new_line, content)
             else:
-                content = content.rstrip() + f"\n{key} = {value}\n"
+                content = content.rstrip() + f"\n{new_line}\n"
         output = Path(output_path)
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(content, encoding="utf-8")
@@ -97,17 +111,111 @@ def write_prusaslicer_custom_config(default_config_path, ticket_settings, output
         return None
 
 
+# ---------------------------------------------------------------------------
+# "Generic <filament>" profiles
+# ---------------------------------------------------------------------------
+
+# Where PrusaSlicer's Generic profile isn't named after the filament type.
+GENERIC_PROFILE_MATERIAL = {"TPU": "FLEX"}
+
+
+@functools.lru_cache(maxsize=None)
+def _resolve_profiles(slicer, printer, print_profile, material):
+    """PrusaSlicer's full config for a set of system profiles, or None if it fails."""
+    fd, path = tempfile.mkstemp(prefix="printqueue_profile_", suffix=".ini")
+    os.close(fd)
+    try:
+        result = subprocess.run(
+            [str(slicer), "--printer-profile", printer, "--print-profile", print_profile,
+             "--material-profile", material, "--save", path],
+            capture_output=True, text=True, timeout=60,
+        )
+        return read_config(path) if result.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    finally:
+        os.unlink(path)
+
+
+def _profile_name(config, key):
+    return config.get(key, "").strip('"')
+
+
+def generic_filament_overrides(filament):
+    """
+    Config values that switch the default config to PrusaSlicer's "Generic <filament>"
+    profile for the same printer, e.g. "Generic PETG @COREONE HF0.4".
+
+    Returns (profile name, overrides), or (None, reason) when the profile isn't available.
+    The overrides are the keys where the Generic profile differs from the default config's
+    own filament profile, so customizations elsewhere in the default config are kept.
+    """
+    slicer = current_app.config["PRUSA_SLICER_PATH"]
+    if not slicer:
+        return None, "PrusaSlicer path not configured"
+
+    base = read_config(current_app.config["SLICER_CONFIG"])
+    current = _profile_name(base, "filament_settings_id")  # "Generic PLA @COREONE HF0.4"
+    printer_suffix = current.partition("@")[2]               # "COREONE HF0.4"
+    material = GENERIC_PROFILE_MATERIAL.get(filament, filament)
+    candidates = [f"Generic {material} @{printer_suffix}"]
+    if " " in printer_suffix:  # Some Generic profiles only exist without the nozzle variant.
+        candidates.append(f"Generic {material} @{printer_suffix.split()[0]}")
+
+    if current in candidates:
+        return current, {}
+
+    profiles = (_profile_name(base, "printer_settings_id"), _profile_name(base, "print_settings_id"))
+    stock = _resolve_profiles(slicer, *profiles, current)
+    for name in candidates:
+        resolved = _resolve_profiles(slicer, *profiles, name)
+        # PrusaSlicer swaps in another filament, without an error, for a profile that
+        # isn't enabled, so check that we got the one we asked for.
+        if stock and resolved and _profile_name(resolved, "filament_settings_id") == name:
+            return name, {k: v for k, v in resolved.items() if stock.get(k) != v}
+
+    return None, (f'No "{candidates[0]}" profile is enabled in PrusaSlicer '
+                  "(add it in the Configuration Wizard's filament list)")
+
+
+def ticket_config_overrides(ticket_settings):
+    """
+    Everything to change in the default config for a ticket: its print settings, and
+    its filament's Generic profile. Returns (overrides, notes for the user).
+
+    Without a Generic profile, only the filament's type and density are changed, so
+    estimates still weigh the right material but temperatures stay the default's.
+    """
+    overrides = slicer_overrides(ticket_settings)
+    notes = {}
+    filament = overrides.get("filament_type")
+    if filament:
+        profile, result = generic_filament_overrides(filament)
+        if profile:
+            overrides.pop("filament_type")
+            overrides.pop("filament_density")
+            overrides.update(result)
+            notes["filament_profile"] = profile
+        else:
+            notes["filament_profile_missing"] = result
+    return overrides, notes
+
+
 def write_ticket_config(ticket_settings, prefix="printqueue_"):
-    """A temp config with the ticket's settings, or None if it has none. The caller deletes it."""
+    """
+    A temp config with the ticket's settings, or None if it has none. The caller deletes it.
+    Returns (path, notes) as for ticket_config_overrides.
+    """
     applied = {k: v for k, v in ticket_settings.items() if v}
     if not applied:
-        return None
+        return None, {}
+    overrides, notes = ticket_config_overrides(applied)
     fd, path = tempfile.mkstemp(prefix=prefix, suffix=".ini")
     os.close(fd)
-    if write_prusaslicer_custom_config(current_app.config["SLICER_CONFIG"], applied, path):
-        return path
+    if write_prusaslicer_custom_config(current_app.config["SLICER_CONFIG"], overrides, path):
+        return path, notes
     os.unlink(path)
-    return None
+    return None, notes
 
 
 # ---------------------------------------------------------------------------
@@ -137,7 +245,7 @@ def estimate_print(filepath, ticket_settings=None):
         return parse_bgcode(str(filepath))
 
     applied = {k: v for k, v in (ticket_settings or {}).items() if v}
-    ticket_config = write_ticket_config(applied, prefix="printqueue_estimate_")
+    ticket_config, notes = write_ticket_config(applied, prefix="printqueue_estimate_")
     if ticket_config:
         try:
             result = _run_estimator(filepath, ticket_config)
@@ -145,6 +253,7 @@ def estimate_print(filepath, ticket_settings=None):
             os.unlink(ticket_config)
         if _sliced_ok(result):
             result["config"]["ticket_settings"] = applied
+            result["config"].update(notes)
             return result
         print(f"Warning: slicing {filepath} with ticket settings {applied} failed; retrying with defaults")
 
