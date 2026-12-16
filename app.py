@@ -144,7 +144,7 @@ def ticket_with_prints(db, ticket_id):
 
 
 def _run_estimator(filepath_str, ext, config_path):
-    """Import estimators lazily so the server starts even if numpy is missing."""
+    """Run the estimator for this file type with the given PrusaSlicer config."""
     if ext in (".3mf", ".stp"):
         from estimators.three_mf_estimator import analyze_3mf_with_prusaslicer
         return analyze_3mf_with_prusaslicer(filepath_str, PRUSA_SLICER_PATH, config_path)
@@ -202,6 +202,48 @@ def scan_and_analyze_stl(filepath_str, ticket_settings=None):
         return result
     except ImportError as e:
         return {"error": f"estimator unavailable: {e}"}
+
+
+# prints columns that come straight from an estimator result of the same name.
+ANALYSIS_COLUMNS = [
+    "size_x_mm", "size_y_mm", "size_z_mm", "volume_mm3", "triangle_count",
+    "has_overhangs", "overhang_area_mm2", "support_vol_mm3",
+    "layer_count", "filament_length_m", "filament_mass_g",
+    "time_minutes", "time_formatted",
+]
+
+
+def analysis_values(analysis):
+    """Map an estimator result onto the prints table's columns."""
+    values = {col: analysis.get(col) for col in ANALYSIS_COLUMNS}
+    values["config_json"] = json.dumps(analysis["config"]) if analysis.get("config") else None
+    values["issues_json"] = json.dumps(analysis["issues"]) if analysis.get("issues") else None
+    values["parse_error"] = analysis.get("error")
+    return values
+
+
+def insert_print(db, ticket_id, filepath, analysis, **extra):
+    """Add a to-do print with its analysis. `extra` sets other columns, e.g. quantity."""
+    ts = now_iso()
+    values = {
+        "ticket_id": ticket_id,
+        "filename": Path(filepath).name,
+        "filepath": str(filepath),
+        "status": "to_do",
+        **analysis_values(analysis),
+        "created_at": ts,
+        "updated_at": ts,
+        **extra,
+    }
+    placeholders = ", ".join("?" * len(values))
+    db.execute(f"INSERT INTO prints ({', '.join(values)}) VALUES ({placeholders})", tuple(values.values()))
+
+
+def update_print_analysis(db, print_id, analysis, **extra):
+    """Replace a print's analysis. `extra` sets other columns, e.g. status."""
+    values = {**analysis_values(analysis), "updated_at": now_iso(), **extra}
+    set_clause = ", ".join(f"{col}=?" for col in values)
+    db.execute(f"UPDATE prints SET {set_clause} WHERE id=?", (*values.values(), print_id))
 
 
 def build_ticket_url(ticket_id):
@@ -717,30 +759,7 @@ def import_from_directory():
                 analysis = scan_and_analyze_stl(stl_path, ticket_slicer_settings)
                 error = analysis.get("error")
 
-                db.execute(
-                    """INSERT INTO prints
-                        (ticket_id, filename, filepath, status,
-                         size_x_mm, size_y_mm, size_z_mm, volume_mm3, triangle_count,
-                         has_overhangs, overhang_area_mm2, support_vol_mm3,
-                         layer_count, filament_length_m, filament_mass_g,
-                         time_minutes, time_formatted, config_json, issues_json, parse_error,
-                         quantity, quantity_completed, created_at, updated_at)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (
-                        ticket_row_id, filename, stl_path, "to_do",
-                        analysis.get("size_x_mm"), analysis.get("size_y_mm"), analysis.get("size_z_mm"),
-                        analysis.get("volume_mm3"), analysis.get("triangle_count"),
-                        analysis.get("has_overhangs"), analysis.get("overhang_area_mm2"), analysis.get("support_vol_mm3"),
-                        analysis.get("layer_count"), analysis.get("filament_length_m"),
-                        analysis.get("filament_mass_g"), analysis.get("time_minutes"),
-                        analysis.get("time_formatted"),
-                        json.dumps(analysis.get("config")) if analysis.get("config") else None,
-                        json.dumps(analysis.get("issues")) if analysis.get("issues") else None,
-                        error,
-                        print_quantity, 0,
-                        ts, ts,
-                    ),
-                )
+                insert_print(db, ticket_row_id, stl_path, analysis, quantity=print_quantity, quantity_completed=0)
                 db.commit()
                 result["added_prints"] += 1
                 result["files_processed"][-1]["status"] = "completed" if not error else "error"
@@ -785,34 +804,8 @@ def add_print(tid):
     
     # Analyze model file
     result = scan_and_analyze_stl(filepath, get_ticket_slicer_settings(db, tid))
-    error = result.get("error")
-    ts = now_iso()
-    filename = filepath_obj.name
-
-    cur = db.execute(
-        """INSERT INTO prints
-            (ticket_id, filename, filepath, status,
-             size_x_mm, size_y_mm, size_z_mm, volume_mm3, triangle_count,
-             has_overhangs, overhang_area_mm2, support_vol_mm3,
-             layer_count, filament_length_m, filament_mass_g,
-             time_minutes, time_formatted, config_json, issues_json, parse_error,
-             created_at, updated_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-        (
-            tid, filename, filepath, "to_do",
-            result.get("size_x_mm"), result.get("size_y_mm"), result.get("size_z_mm"),
-            result.get("volume_mm3"), result.get("triangle_count"),
-            result.get("has_overhangs"), result.get("overhang_area_mm2"), result.get("support_vol_mm3"),
-            result.get("layer_count"), result.get("filament_length_m"),
-            result.get("filament_mass_g"), result.get("time_minutes"),
-            result.get("time_formatted"),
-            json.dumps(result.get("config")) if result.get("config") else None,
-            json.dumps(result.get("issues")) if result.get("issues") else None,
-            error,
-            ts, ts,
-        ),
-    )
-    db.execute("UPDATE tickets SET updated_at=? WHERE id=?", (ts, tid))
+    insert_print(db, tid, filepath, result)
+    db.execute("UPDATE tickets SET updated_at=? WHERE id=?", (now_iso(), tid))
     db.commit()
     return jsonify(ticket_with_prints(db, tid)), 201
 
@@ -947,24 +940,7 @@ def reanalyze_print(pid):
         return jsonify({"error": "not found"}), 404
 
     result = scan_and_analyze_stl(p["filepath"], get_ticket_slicer_settings(db, p["ticket_id"]))
-    error = result.get("error")
-    ts = now_iso()
-    db.execute("""UPDATE prints SET
-        size_x_mm=?, size_y_mm=?, size_z_mm=?, volume_mm3=?, triangle_count=?,
-        layer_count=?, filament_length_m=?, filament_mass_g=?,
-        time_minutes=?, time_formatted=?, config_json=?, issues_json=?, parse_error=?, updated_at=?
-        WHERE id=?""",
-        (
-            result.get("size_x_mm"), result.get("size_y_mm"), result.get("size_z_mm"),
-            result.get("volume_mm3"), result.get("triangle_count"),
-            result.get("layer_count"), result.get("filament_length_m"),
-            result.get("filament_mass_g"), result.get("time_minutes"),
-            result.get("time_formatted"),
-            json.dumps(result.get("config")) if result.get("config") else None,
-            json.dumps(result.get("issues")) if result.get("issues") else None,
-            error, ts, pid,
-        ),
-    )
+    update_print_analysis(db, pid, result)
     db.commit()
     return jsonify(ticket_with_prints(db, p["ticket_id"]))
 
@@ -1037,17 +1013,7 @@ def scan_ticket_for_updates(tid):
     if not external_id:
         return jsonify({"error": "ticket has no external ID"}), 400
     
-    # Find ticket directory
-    import re
-    ticket_dir = None
-    for subdir in Path(PRINT_ROOT_DIR).iterdir():
-        if not subdir.is_dir():
-            continue
-        match = re.match(r"^(\d+)\s*-\s*(.+)$", subdir.name.strip())
-        if match and int(match.group(1)) == external_id:
-            ticket_dir = subdir
-            break
-    
+    ticket_dir = find_ticket_directory(external_id)
     if not ticket_dir:
         return jsonify({"error": "ticket directory not found"}), 404
 
@@ -1062,8 +1028,7 @@ def scan_ticket_for_updates(tid):
         "SELECT id, filename, filepath, status, updated_at FROM prints WHERE ticket_id=?", (tid,)
     ).fetchall()
     existing_by_name = {dict(p)["filename"]: dict(p) for p in existing_prints}
-    
-    ts = now_iso()
+
     result = {"added": [], "updated": [], "removed": [], "errors": []}
     
     # Check for new or updated files
@@ -1082,24 +1047,7 @@ def scan_ticket_for_updates(tid):
                 # File has been updated - rescan it
                 analysis = scan_and_analyze_stl(str(filepath), ticket_slicer_settings)
                 error = analysis.get("error")
-                
-                db.execute("""UPDATE prints SET
-                    size_x_mm=?, size_y_mm=?, size_z_mm=?, volume_mm3=?, triangle_count=?,
-                    layer_count=?, filament_length_m=?, filament_mass_g=?,
-                    time_minutes=?, time_formatted=?, config_json=?, issues_json=?, parse_error=?, 
-                    status=?, updated_at=?
-                    WHERE id=?""",
-                    (
-                        analysis.get("size_x_mm"), analysis.get("size_y_mm"), analysis.get("size_z_mm"),
-                        analysis.get("volume_mm3"), analysis.get("triangle_count"),
-                        analysis.get("layer_count"), analysis.get("filament_length_m"),
-                        analysis.get("filament_mass_g"), analysis.get("time_minutes"),
-                        analysis.get("time_formatted"),
-                        json.dumps(analysis.get("config")) if analysis.get("config") else None,
-                        json.dumps(analysis.get("issues")) if analysis.get("issues") else None,
-                        error, "to_do", ts, existing["id"],
-                    ),
-                )
+                update_print_analysis(db, existing["id"], analysis, status="to_do")
                 result["updated"].append(filename)
                 if error:
                     result["errors"].append({"file": filename, "error": error})
@@ -1107,30 +1055,7 @@ def scan_ticket_for_updates(tid):
             # New file - add as print
             analysis = scan_and_analyze_stl(str(filepath), ticket_slicer_settings)
             error = analysis.get("error")
-            
-            db.execute(
-                """INSERT INTO prints
-                    (ticket_id, filename, filepath, status,
-                     size_x_mm, size_y_mm, size_z_mm, volume_mm3, triangle_count,
-                     has_overhangs, overhang_area_mm2, support_vol_mm3,
-                     layer_count, filament_length_m, filament_mass_g,
-                     time_minutes, time_formatted, config_json, issues_json, parse_error,
-                     created_at, updated_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (
-                    tid, filename, str(filepath), "to_do",
-                    analysis.get("size_x_mm"), analysis.get("size_y_mm"), analysis.get("size_z_mm"),
-                    analysis.get("volume_mm3"), analysis.get("triangle_count"),
-                    analysis.get("has_overhangs"), analysis.get("overhang_area_mm2"), analysis.get("support_vol_mm3"),
-                    analysis.get("layer_count"), analysis.get("filament_length_m"),
-                    analysis.get("filament_mass_g"), analysis.get("time_minutes"),
-                    analysis.get("time_formatted"),
-                    json.dumps(analysis.get("config")) if analysis.get("config") else None,
-                    json.dumps(analysis.get("issues")) if analysis.get("issues") else None,
-                    error,
-                    ts, ts,
-                ),
-            )
+            insert_print(db, tid, filepath, analysis)
             result["added"].append(filename)
             if error:
                 result["errors"].append({"file": filename, "error": error})
@@ -1182,4 +1107,6 @@ def stats():
 if __name__ == "__main__":
     init_db(DB_PATH, BASE_DIR)
     print("\n🖨️  PrintQueue running at http://localhost:5000")
-    app.run(debug=True, port=5000)
+    # Flask's debugger can run arbitrary code, so it's opt-in: FLASK_DEBUG=1
+    debug = os.getenv("FLASK_DEBUG", "").strip().lower() in ("1", "true", "yes")
+    app.run(debug=debug, port=5000)

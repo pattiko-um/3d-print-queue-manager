@@ -8,7 +8,8 @@ Built with Python, with a Flask/SQLite backend and vanilla JS/CSS/HTML frontend.
 
 ### Prerequisites
 - Python 3.8+
-- Dependencies: Flask, python-dotenv (install via `pip install -r requirements.txt`)
+- PrusaSlicer (used to estimate print time and filament)
+- Dependencies: `pip install -r requirements.txt`
 
 ### Environment Configuration
 Create a `.env` file in the project root with:
@@ -62,6 +63,18 @@ python app.py
 ```
 
 Server runs at `http://localhost:5000`
+
+Flask's debug mode (auto-reload and in-browser debugger) is off by default. Turn it on for local development only:
+
+```bash
+FLASK_DEBUG=1 python app.py
+```
+
+## Testing
+
+```bash
+pytest
+```
 
 ## Project Structure
 
