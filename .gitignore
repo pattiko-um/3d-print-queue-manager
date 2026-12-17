@@ -1,3 +1,6 @@
+.DS_Store
 .env
 printqueue.db
 __pycache__
+tests/data
+tests/data*.backup-*.db

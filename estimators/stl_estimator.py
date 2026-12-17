@@ -26,9 +26,6 @@ Estimation model (v2):
 import struct
 import math
 import os
-import subprocess
-import tempfile
-import re
 
 
 LAYER_HEIGHT = 0.2          # mm
@@ -373,122 +370,59 @@ def analyze_stl(filepath):
         return {"error": str(e)}
 
 
-def analyze_stl_with_prusaslicer(filepath, prusaslicer_path="prusaslicer", config_path="./prusa_configs/default.ini"):
+def analyze_stl_with_prusaslicer(filepath, prusaslicer_path="prusaslicer", config_path=None):
     """
     Use PrusaSlicer CLI to generate G-code and extract accurate estimates.
-    Falls back to geometry-based estimation if PrusaSlicer fails.
+    Falls back to geometry-based estimation if PrusaSlicer fails; the result's
+    config["method"] and config["fallback_reason"] record when that happens.
     """
+    # Shared with the 3MF path: forces text G-code, centers on the bed, cleans up.
+    from estimators.three_mf_estimator import _export_gcode_and_parse
+
+    triangles = parse_stl(filepath)
+    if not triangles:
+        return {"error": "No geometry found in STL"}
+
+    if not prusaslicer_path:
+        return _fallback(filepath, "PrusaSlicer path not configured")
+
     try:
-        # First, get geometry for basic info
-        triangles = parse_stl(filepath)
-        if not triangles:
-            return {"error": "No geometry found in STL"}
-        geo = compute_geometry(triangles)
+        estimates = _export_gcode_and_parse(filepath, prusaslicer_path, config_path)
+    except Exception as exc:
+        return _fallback(filepath, f"PrusaSlicer failed: {exc}")
+    if not estimates:
+        return _fallback(filepath, "PrusaSlicer did not generate estimates")
 
-        # Try PrusaSlicer
-        with tempfile.NamedTemporaryFile(suffix=".gcode", delete=False) as tmp:
-            gcode_path = tmp.name
-        cmd = [prusaslicer_path, "--export-gcode", "--output", gcode_path, filepath]
-        if config_path:
-            cmd = [prusaslicer_path, "--load", config_path, "--export-gcode", "--output", gcode_path, filepath]
-
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-
-        if result.returncode != 0:
-            return analyze_stl(filepath)
-
-        estimates = parse_gcode_estimates(gcode_path)
-        os.unlink(gcode_path)
-
-        if not estimates:
-            return analyze_stl(filepath)
-
-        return {
-            "triangle_count":     len(triangles),
-            "size_x_mm":          geo["size_x"],
-            "size_y_mm":          geo["size_y"],
-            "size_z_mm":          geo["size_z"],
-            "volume_mm3":         round(geo["volume_mm3"], 2),
-            "surface_area_mm2":   round(geo["surface_area_mm2"], 2),
-            "has_overhangs":      geo["has_overhangs"],
-            "overhang_area_mm2":  geo["overhang_area_mm2"],
-            "layer_count":        estimates.get("layer_count"),
-            "filament_length_m":  estimates.get("filament_length_m"),
-            "filament_mass_g":    estimates.get("filament_mass_g"),
-            "time_minutes":       estimates.get("time_minutes"),
-            "time_formatted":     estimates.get("time_formatted"),
-            "issues":             [],  # PrusaSlicer doesn't provide geometry validation
-            "config": {
-                "method":             "PrusaSlicer G-code generation",
-                "layer_height_mm":    LAYER_HEIGHT,
-                "nozzle_diameter_mm": NOZZLE_DIAMETER,
-                "infill_pct":         int(INFILL_DENSITY * 100),
-                "supports":           "PrusaSlicer automatic",
-                "perimeters":         PERIMETERS,
-                "filament":           "PLA 1.75mm",
-            },
-        }
-    except Exception:
-        return analyze_stl(filepath)
+    geo = compute_geometry(triangles)
+    return {
+        "triangle_count":     len(triangles),
+        "size_x_mm":          geo["size_x"],
+        "size_y_mm":          geo["size_y"],
+        "size_z_mm":          geo["size_z"],
+        "volume_mm3":         round(geo["volume_mm3"], 2),
+        "surface_area_mm2":   round(geo["surface_area_mm2"], 2),
+        "has_overhangs":      geo["has_overhangs"],
+        "overhang_area_mm2":  geo["overhang_area_mm2"],
+        "layer_count":        estimates.get("layer_count"),
+        "filament_length_m":  estimates.get("filament_length_m"),
+        "filament_mass_g":    estimates.get("filament_mass_g"),
+        "time_minutes":       estimates.get("time_minutes"),
+        "time_formatted":     estimates.get("time_formatted"),
+        "issues":             [],  # PrusaSlicer doesn't provide geometry validation
+        "config": {
+            "method":             "PrusaSlicer G-code generation",
+            "supports":           "PrusaSlicer automatic",
+        },
+    }
 
 
-def parse_gcode_estimates(gcode_path):
-    """
-    Parse PrusaSlicer G-code for time and filament estimates.
-    Returns dict with time_minutes, filament_length_m, filament_mass_g, etc.
-    """
-    with open(gcode_path, "r", encoding="utf-8", errors="ignore") as f:
-        content = f.read()
-
-    estimates = {}
-
-    # Time: ; estimated printing time (normal mode) = 1h 23m 45s
-    # or: estimated printing time (normal mode)=6h 15m 42s
-    time_match = re.search(r"(?:;\s*)?estimated printing time \(normal mode\)\s*=\s*(.+)", content)
-    if time_match:
-        time_str = time_match.group(1).strip()
-        minutes = parse_time_string(time_str)
-        if minutes:
-            estimates["time_minutes"] = round(minutes, 1)
-            estimates["time_formatted"] = time_str
-
-    # Filament length: ; filament used [mm] = 1234.56
-    # or: filament used [mm]=51877.73
-    length_match = re.search(r"(?:;\s*)?filament used \[mm\]\s*=\s*([\d.]+)", content)
-    if length_match:
-        length_mm = float(length_match.group(1))
-        estimates["filament_length_m"] = round(length_mm / 1000, 2)
-
-    # Filament mass: ; filament used [g] = 15.2
-    # or: filament used [g]=154.73
-    mass_match = re.search(r"(?:;\s*)?filament used \[g\]\s*=\s*([\d.]+)", content)
-    if mass_match:
-        estimates["filament_mass_g"] = round(float(mass_match.group(1)), 1)
-
-    # Layer count: ; total layers count = 123
-    layer_match = re.search(r"(?:;\s*)?total layers count\s*=\s*(\d+)", content)
-    if layer_match:
-        estimates["layer_count"] = int(layer_match.group(1))
-
-    return estimates if estimates else None
-
-
-def parse_time_string(time_str):
-    """Parse '1h 23m 45s' into minutes."""
-    hours = 0
-    minutes = 0
-    seconds = 0
-    
-    parts = time_str.split()
-    for i, part in enumerate(parts):
-        if part.endswith('h'):
-            hours = int(part[:-1])
-        elif part.endswith('m'):
-            minutes = int(part[:-1])
-        elif part.endswith('s'):
-            seconds = int(part[:-1])
-    
-    return hours * 60 + minutes + seconds / 60
+def _fallback(filepath, reason):
+    print(f"Warning: geometry fallback estimate for {filepath}: {reason}")
+    result = analyze_stl(filepath)
+    if "config" in result:
+        result["config"]["method"] = "geometry heuristic (fallback)"
+        result["config"]["fallback_reason"] = reason
+    return result
 
 
 if __name__ == "__main__":

@@ -41,6 +41,11 @@ def analyze_3mf_with_prusaslicer(filepath, prusaslicer_path="prusaslicer", confi
 
 
 def _parse_model_info(filepath, prusaslicer_path):
+    """Combine PrusaSlicer --info across every object in the file.
+
+    A 3MF plate prints one block per object: volume and facets are summed,
+    and each size is the largest object's on that axis.
+    """
     if not os.path.isfile(filepath):
         return None
 
@@ -51,20 +56,19 @@ def _parse_model_info(filepath, prusaslicer_path):
 
     info = {}
     for line in result.stdout.splitlines():
-        line = line.strip()
-        if not line or "=" not in line:
+        key, sep, value = line.partition("=")
+        key, value = key.strip(), value.strip()
+        if not sep:
             continue
-        key, value = [part.strip() for part in line.split("=", 1)]
-        if key in {"size_x", "size_y", "size_z", "volume"}:
-            try:
-                info[key] = float(value)
-            except ValueError:
-                continue
-        elif key == "number_of_facets":
-            try:
-                info[key] = int(value)
-            except ValueError:
-                continue
+        try:
+            if key in ("size_x", "size_y", "size_z"):
+                info[key] = max(info.get(key, 0.0), float(value))
+            elif key == "volume":
+                info[key] = info.get(key, 0.0) + float(value)
+            elif key == "number_of_facets":
+                info[key] = info.get(key, 0) + int(value)
+        except ValueError:
+            continue
     return info if info else None
 
 
@@ -84,7 +88,9 @@ def _export_gcode_and_parse(filepath, prusaslicer_path, config_path):
         else:
             cmd += ["--load", temp_config_path] if temp_config_path else []
 
-        bed_center = _bed_center_from_config(config_path)
+        # A 3MF keeps the operator's plate layout; centering would stack every
+        # object on one spot, and PrusaSlicer then refuses to slice the plate.
+        bed_center = None if str(filepath).lower().endswith(".3mf") else _bed_center_from_config(config_path)
         if bed_center:
             cmd += ["--center", f"{bed_center[0]},{bed_center[1]}"]
         cmd += ["--export-gcode", "--output", gcode_path, filepath]
@@ -181,6 +187,9 @@ def parse_gcode_estimates(gcode_path):
     layer_match = re.search(r"(?:;\s*)?total layers count\s*=\s*(\d+)", content)
     if layer_match:
         estimates["layer_count"] = int(layer_match.group(1))
+    elif ";LAYER_CHANGE" in content:
+        # PrusaSlicer 2.9 dropped the total; it still marks every layer.
+        estimates["layer_count"] = len(re.findall(r"(?m)^;LAYER_CHANGE", content))
 
     return estimates if estimates else None
 
