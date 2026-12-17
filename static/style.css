@@ -85,6 +85,14 @@ header {
 .hstat { display: flex; flex-direction: column; align-items: flex-end; }
 .hstat-val { font-family: var(--mono); font-size: 13px; font-weight: 600; }
 .hstat-label { font-size: 10px; }
+.hstat-heading {
+  align-self: center;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text2);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
 
 .main {
   display: grid;
@@ -315,6 +323,14 @@ header {
   font-size: 11px;
   font-weight: 600;
 }
+
+/* How much printing a ticket has left. */
+.ticket-weight { display: flex; flex-direction: column; gap: 4px; margin: 2px 0; }
+.weight-bar { height: 4px; border-radius: 2px; background: var(--border); overflow: hidden; }
+.weight-fill { height: 100%; border-radius: 2px; background: var(--weight); }
+.weight-light  { --weight: var(--green); }
+.weight-medium { --weight: var(--yellow); }
+.weight-heavy  { --weight: var(--red); }
 
 /* A ticket card's prints, when it's expanded. On a narrow card the name
    takes its own line and the controls wrap below it. */

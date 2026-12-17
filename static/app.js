@@ -18,6 +18,11 @@ const PRINT_STATUS_LABELS = {
 };
 const PRINT_BOARD_STATUSES = ['to_do', 'printing', 'complete'];
 
+// The shop prints 8 hours a day, Monday to Friday, on two printers. Estimates
+// assume both are always busy, so a day clears 16 hours of print time.
+const PRINT_HOURS_PER_DAY = 8;
+const PRINTERS = 2;
+
 // The board column a print sits in: queued prints are shown with the to-do ones.
 const boardStatus = status => (PRINT_BOARD_STATUSES.includes(status) ? status : 'to_do');
 
@@ -68,17 +73,109 @@ async function refresh(ticket = null) {
 async function loadTickets() {
   tickets = await api('/tickets');
   renderTicketList();
-  loadStats();
+  renderHeaderStats();
 }
 
-async function loadStats() {
-  const s = await api('/stats');
-  const set = (id, value) => { document.getElementById(id).textContent = value; };
-  set('stat-todo', s.tickets.received || 0);
-  set('stat-inprog', s.tickets.in_process || 0);
-  set('stat-done', s.tickets.complete || 0);
-  set('stat-time', formatTime(s.total_time_minutes));
-  set('stat-filament', `${(s.total_filament_g / 1000).toFixed(2)} kg`);
+// ============================================================
+// Queue estimates, in print days (PRINT_HOURS_PER_DAY on each of PRINTERS, on weekdays)
+// ============================================================
+// A ticket is printing once it's In Progress or one of its prints is on a printer.
+const isPrinting = t => t.status === 'in_process' || (t.prints || []).some(p => p.status === 'printing');
+
+// Print order: tickets already printing, then the rest by ticket number.
+const queueOrder = (a, b) => (isPrinting(b) - isPrinting(a)) || (ticketNumber(a) - ticketNumber(b));
+
+// Open tickets with copies still to print, in the order they'll be printed.
+const queuedTickets = () => tickets
+  .filter(t => t.status !== 'closed' && t.remaining_prints > 0)
+  .sort(queueOrder);
+
+const sumOf = (items, key) => items.reduce((total, item) => total + (item[key] || 0), 0);
+const printDays = minutes => minutes / 60 / (PRINT_HOURS_PER_DAY * PRINTERS);
+
+function printDaysLabel(minutes) {
+  if (!minutes) return '—';
+  const days = Math.ceil(printDays(minutes));
+  return `~${days} print day${days === 1 ? '' : 's'}`;
+}
+
+// The weekday `minutes` of printing would finish on, starting today.
+// Holidays and the time already past today aren't counted.
+function finishDate(minutes) {
+  if (!minutes) return 'Now';
+  const date = new Date();
+  const isWeekend = d => d.getDay() === 0 || d.getDay() === 6;
+  while (isWeekend(date)) date.setDate(date.getDate() + 1);
+  for (let left = Math.ceil(printDays(minutes)) - 1; left > 0;) {
+    date.setDate(date.getDate() + 1);
+    if (!isWeekend(date)) left--;
+  }
+  return date.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
+}
+
+// The whole queue on the board; in a ticket, what's ahead of it and when it should be done.
+function renderHeaderStats() {
+  const queue = queuedTickets();
+  const stat = (value, label, title = '') => `
+    <div class="hstat" title="${esc(title)}">
+      <span class="hstat-val">${esc(value)}</span>
+      <span class="hstat-label">${label}</span>
+    </div>`;
+
+  let heading, stats;
+  if (activeTicket) {
+    // Nothing is ahead of a ticket that's printing; its estimate is just its own prints left.
+    const printing = isPrinting(activeTicket);
+    const ahead = printing ? [] : queue.filter(t => t.id !== activeTicket.id && queueOrder(t, activeTicket) < 0);
+    const aheadMinutes = sumOf(ahead, 'remaining_time_minutes');
+    const throughThisTicket = aheadMinutes + (activeTicket.remaining_time_minutes || 0);
+    const done = stat(activeTicket.remaining_prints ? finishDate(throughThisTicket) : 'Done', 'This ticket done',
+      printing ? printDaysLabel(throughThisTicket) : `${printDaysLabel(throughThisTicket)}, including this ticket`);
+    if (printing) {
+      heading = `#${ticketNumber(activeTicket)} is printing`;
+      stats = [
+        stat(activeTicket.remaining_prints, 'Prints left'),
+        stat(formatTime(activeTicket.remaining_time_minutes), 'Print time left', printDaysLabel(throughThisTicket)),
+        done,
+      ];
+    } else {
+      heading = `Ahead of #${ticketNumber(activeTicket)}`;
+      stats = [
+        stat(ahead.length, 'Tickets'),
+        stat(sumOf(ahead, 'remaining_prints'), 'Prints'),
+        stat(formatTime(aheadMinutes), 'Print time', printDaysLabel(aheadMinutes)),
+        done,
+      ];
+    }
+  } else {
+    const minutes = sumOf(queue, 'remaining_time_minutes');
+    heading = 'Queue';
+    stats = [
+      stat(queue.length, 'Tickets'),
+      stat(sumOf(queue, 'remaining_prints'), 'Prints'),
+      stat(formatTime(minutes), 'Print time', printDaysLabel(minutes)),
+      stat(finishDate(minutes), 'Queue clear', printDaysLabel(minutes)),
+    ];
+  }
+  document.getElementById('headerStats').innerHTML = `<span class="hstat-heading">${esc(heading)}</span>${stats.join('')}`;
+}
+
+// How much printing a ticket has left: a bar where full is a week of print days.
+function ticketWeight(t) {
+  const minutes = t.remaining_time_minutes || 0;
+  if (!t.remaining_prints) return '<div class="board-card-meta">Nothing left to print</div>';
+  const days = printDays(minutes);
+  const level = days <= 1 ? 'light' : days <= 3 ? 'medium' : 'heavy';
+  const width = Math.max(3, Math.min(100, days / 5 * 100));
+  return `
+    <div class="ticket-weight weight-${level}" title="Print time left; a full bar is a week of printing">
+      <div class="weight-bar"><div class="weight-fill" style="width:${width}%"></div></div>
+      <div class="board-card-meta">
+        <span>⏱ ${formatTime(minutes)}</span>
+        <span>${t.remaining_prints} pc${t.remaining_prints === 1 ? '' : 's'}</span>
+        <span>${printDaysLabel(minutes)}</span>
+      </div>
+    </div>`;
 }
 
 // ============================================================
@@ -283,10 +380,7 @@ function renderTicketCard(t) {
     <div class="board-card ticket-card ${t.id === activeTicket?.id ? 'active' : ''}" ${draggableAttrs(t.id, t.status)}>
       ${ticketCardHeader(t)}
       ${expanded ? '' : descriptionPreview(t)}
-      <div class="board-card-meta">
-        <span>⏱ ${formatTime(t.remaining_time_minutes)}</span>
-        <span>🧵 ${fmtGrams(t.remaining_filament_g)}</span>
-      </div>
+      ${ticketWeight(t)}
       <span class="link" onclick="toggleTicketCard(${t.id})">${expanded ? 'Collapse' : 'Expand'}</span>
       ${notesHtml(t.notes, `editTicketNotes(event, ${t.id})`)}
       <div class="print-status-grid">
@@ -344,6 +438,7 @@ function closeTicketDetail() {
   document.querySelector('.app').classList.remove('detail-open');
   document.getElementById('detailPane').innerHTML = '';
   renderTicketList();
+  renderHeaderStats();
 }
 
 function renderDetail(ticket) {
@@ -422,6 +517,7 @@ function renderDetail(ticket) {
 
       <div class="board print-board">${renderPrintBoard(ticket.prints)}</div>
     </div>`;
+  renderHeaderStats();
 }
 
 function renderPrintBoard(prints) {
