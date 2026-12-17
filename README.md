@@ -70,6 +70,20 @@ Flask's debug mode (auto-reload and in-browser debugger) is off by default. Turn
 FLASK_DEBUG=1 python app.py
 ```
 
+## Reimporting active tickets
+
+To refresh tickets already in the database after an import or estimate fix:
+
+```bash
+flask --app app reimport
+```
+
+This updates every ticket whose folder is directly in `PRINT_ROOT_DIR`. Closed tickets in `archive/` are left alone. From `ticket-data.json` it refreshes the requester, title, description and print settings, and it re-estimates every model file. Folders that haven't been imported yet are imported.
+
+It keeps everything set in the app: ticket status, priority and notes, and each print's status, quantity, completed copies and notes. Prints whose file has left the folder are listed, not deleted; use "Scan for updates" on the ticket to remove them.
+
+The database is first copied to `db/printqueue.backup-<time>.db` (skip with `--no-backup`). Each ticket is saved as it finishes, and estimating with PrusaSlicer takes a few seconds per file.
+
 ## Testing
 
 ```bash

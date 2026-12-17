@@ -8,6 +8,7 @@ from flask import Flask, send_from_directory
 
 from db.init_db import init_db
 from printqueue import database, prints, tickets
+from printqueue.folder_import import reimport_command
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
@@ -44,4 +45,5 @@ def create_app(config=None):
 
     app.register_blueprint(tickets.bp)
     app.register_blueprint(prints.bp)
+    app.cli.add_command(reimport_command)
     return app

@@ -9,10 +9,10 @@ from printqueue.database import (
     get_db, insert_print, normalize_ticket_status, now_iso, print_totals, row_to_dict,
     ticket_with_prints, touch_ticket, update_print_analysis,
 )
+from printqueue.folder_import import create_ticket_from_folder, find_imported_ticket, folder_metadata
 from printqueue.slicer import estimate_print, ticket_slicer_settings
 from printqueue.ticket_files import (
-    build_ticket_url, find_ticket_data_file, find_ticket_directory, list_model_files,
-    load_ticket_metadata, move_ticket_directory, scan_print_root,
+    build_ticket_url, find_ticket_directory, list_model_files, move_ticket_directory, scan_print_root,
 )
 
 bp = Blueprint("tickets", __name__, url_prefix="/api")
@@ -154,37 +154,6 @@ def stats():
 # The shared print folder
 # ---------------------------------------------------------------------------
 
-def _create_ticket_from_folder(db, folder):
-    """Insert a ticket for a scanned folder, filled from its ticket-data.json. Returns the metadata."""
-    ticket_id = folder["ticket_id"]
-    metadata = load_ticket_metadata(find_ticket_data_file(folder["directory"]))
-    try:
-        external_ticket_id = int(metadata.get("request_id") or ticket_id)
-    except (TypeError, ValueError):
-        external_ticket_id = ticket_id
-
-    ts = now_iso()
-    values = {
-        "id": ticket_id,
-        "title": metadata.get("title") or f"TDX #{ticket_id} - {folder['title']}",
-        "requester": metadata.get("requester") or metadata.get("username") or folder["username"],
-        "username": metadata.get("username") or folder["username"],
-        "external_ticket_id": external_ticket_id,
-        "ticket_url": build_ticket_url(external_ticket_id),
-        "status": "received",
-        "created_at": ts,
-        "updated_at": ts,
-        "responsible": metadata.get("responsible", ""),
-        "description": metadata.get("description", ""),
-        **{field: str(metadata.get(field, "")) for field in (
-            "filament", "infill_density", "infill_pattern", "layer_height", "top_and_bottom_fill_pattern")},
-    }
-    placeholders = ", ".join("?" * len(values))
-    db.execute(f"INSERT INTO tickets ({', '.join(values)}) VALUES ({placeholders})", tuple(values.values()))
-    db.commit()
-    return metadata
-
-
 @bp.post("/import-from-directory")
 def import_from_directory():
     """
@@ -213,12 +182,14 @@ def import_from_directory():
             ticket_id = folder["ticket_id"]
             yield emit({"type": "ticket", "ticket_id": ticket_id})
 
-            if db.execute("SELECT 1 FROM tickets WHERE external_ticket_id=?", (ticket_id,)).fetchone():
+            if find_imported_ticket(db, folder):
                 result["skipped_tickets"] += 1
                 yield emit({"type": "ticket", "ticket_id": ticket_id, "status": "skipped"})
                 continue
 
-            metadata = _create_ticket_from_folder(db, folder)
+            metadata = folder_metadata(folder)
+            create_ticket_from_folder(db, folder, metadata)
+            db.commit()
             result["created_tickets"] += 1
             settings = ticket_slicer_settings(db, ticket_id)
 
