@@ -18,8 +18,8 @@ const PRINT_STATUS_LABELS = {
 };
 const PRINT_BOARD_STATUSES = ['to_do', 'printing', 'complete'];
 
-// The shop prints 8 hours a day, Monday to Friday, on two printers. Estimates
-// assume both are always busy, so a day clears 16 hours of print time.
+// The shop prints 8 hours a day, Monday to Friday, on two printers. A ticket
+// stays on one printer until it's done (it's usually one reel of filament).
 const PRINT_HOURS_PER_DAY = 8;
 const PRINTERS = 2;
 
@@ -77,7 +77,7 @@ async function loadTickets() {
 }
 
 // ============================================================
-// Queue estimates, in print days (PRINT_HOURS_PER_DAY on each of PRINTERS, on weekdays)
+// Queue estimates, in print days (PRINT_HOURS_PER_DAY of one printer, on weekdays)
 // ============================================================
 // A ticket is printing once it's In Progress or one of its prints is on a printer.
 const isPrinting = t => t.status === 'in_process' || (t.prints || []).some(p => p.status === 'printing');
@@ -91,7 +91,22 @@ const queuedTickets = () => tickets
   .sort(queueOrder);
 
 const sumOf = (items, key) => items.reduce((total, item) => total + (item[key] || 0), 0);
-const printDays = minutes => minutes / 60 / (PRINT_HOURS_PER_DAY * PRINTERS);
+const printDays = minutes => minutes / 60 / PRINT_HOURS_PER_DAY;
+
+// When each queued ticket starts and finishes, in print minutes from now. In
+// print order, each ticket takes whichever printer frees up first and keeps
+// it until all its copies are done.
+function scheduleQueue(queue) {
+  const freeAt = Array(PRINTERS).fill(0);
+  const times = new Map();
+  for (const t of queue) {
+    const printer = freeAt.indexOf(Math.min(...freeAt));
+    const start = freeAt[printer];
+    freeAt[printer] += t.remaining_time_minutes || 0;
+    times.set(t.id, { start, end: freeAt[printer] });
+  }
+  return { times, clearAt: Math.max(...freeAt) };
+}
 
 function printDaysLabel(minutes) {
   if (!minutes) return '—';
@@ -116,6 +131,7 @@ function finishDate(minutes) {
 // The whole queue on the board; in a ticket, what's ahead of it and when it should be done.
 function renderHeaderStats() {
   const queue = queuedTickets();
+  const { times, clearAt } = scheduleQueue(queue);
   const stat = (value, label, title = '') => `
     <div class="hstat" title="${esc(title)}">
       <span class="hstat-val">${esc(value)}</span>
@@ -124,26 +140,23 @@ function renderHeaderStats() {
 
   let heading, stats;
   if (activeTicket) {
-    // Nothing is ahead of a ticket that's printing; its estimate is just its own prints left.
-    const printing = isPrinting(activeTicket);
-    const ahead = printing ? [] : queue.filter(t => t.id !== activeTicket.id && queueOrder(t, activeTicket) < 0);
-    const aheadMinutes = sumOf(ahead, 'remaining_time_minutes');
-    const throughThisTicket = aheadMinutes + (activeTicket.remaining_time_minutes || 0);
-    const done = stat(activeTicket.remaining_prints ? finishDate(throughThisTicket) : 'Done', 'This ticket done',
-      printing ? printDaysLabel(throughThisTicket) : `${printDaysLabel(throughThisTicket)}, including this ticket`);
-    if (printing) {
+    const slot = times.get(activeTicket.id);  // missing when nothing is left to print
+    const done = stat(slot ? finishDate(slot.end) : 'Done', 'This ticket done', slot ? printDaysLabel(slot.end) : '');
+    if (isPrinting(activeTicket)) {
       heading = `#${ticketNumber(activeTicket)} is printing`;
       stats = [
         stat(activeTicket.remaining_prints, 'Prints left'),
-        stat(formatTime(activeTicket.remaining_time_minutes), 'Print time left', printDaysLabel(throughThisTicket)),
+        stat(formatTime(activeTicket.remaining_time_minutes), 'Print time left'),
         done,
       ];
     } else {
+      const ahead = queue.filter(t => t.id !== activeTicket.id && queueOrder(t, activeTicket) < 0);
+      const wait = slot ? slot.start : 0;
       heading = `Ahead of #${ticketNumber(activeTicket)}`;
       stats = [
         stat(ahead.length, 'Tickets'),
         stat(sumOf(ahead, 'remaining_prints'), 'Prints'),
-        stat(formatTime(aheadMinutes), 'Print time', printDaysLabel(aheadMinutes)),
+        stat(wait ? formatTime(wait) : 'None', 'Wait for a printer', printDaysLabel(wait)),
         done,
       ];
     }
@@ -153,8 +166,8 @@ function renderHeaderStats() {
     stats = [
       stat(queue.length, 'Tickets'),
       stat(sumOf(queue, 'remaining_prints'), 'Prints'),
-      stat(formatTime(minutes), 'Print time', printDaysLabel(minutes)),
-      stat(finishDate(minutes), 'Queue clear', printDaysLabel(minutes)),
+      stat(formatTime(minutes), 'Print time', `${PRINTERS} printers, one ticket on each at a time`),
+      stat(finishDate(clearAt), 'Queue clear', printDaysLabel(clearAt)),
     ];
   }
   document.getElementById('headerStats').innerHTML = `<span class="hstat-heading">${esc(heading)}</span>${stats.join('')}`;
