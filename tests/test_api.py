@@ -248,7 +248,9 @@ def test_stats_add_up_every_ticket(client):
 def test_serves_the_frontend(tmp_path):
     from printqueue import create_app
     client = create_app({"DB_PATH": tmp_path / "test.db", "PRINT_ROOT_DIR": None}).test_client()
-    assert b"/static/app.js" in client.get("/").data
+    for view in ("/", "/complete", "/tickets/11685939"):
+        assert b"/static/app.js" in client.get(view).data, view
+    assert client.get("/tickets/not-a-number").status_code == 404
     assert client.get("/static/app.js").status_code == 200
     assert client.get("/static/style.css").status_code == 200
 

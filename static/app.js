@@ -31,7 +31,7 @@ const boardStatus = status => (PRINT_BOARD_STATUSES.includes(status) ? status : 
 // ============================================================
 let tickets = [];
 let activeTicket = null;          // the ticket open in the detail view
-let showingClosedTickets = false;
+let showingClosedTickets = location.pathname === '/complete';
 let dragged = null;               // { id, from } while a card is being dragged
 const expandedTicketCards = new Set();
 const expandedPrints = new Set();
@@ -317,16 +317,6 @@ function renderTicketList() {
   else el.innerHTML = showingClosedTickets ? renderClosedTickets() : renderTicketBoard();
 }
 
-function showClosedTickets() {
-  showingClosedTickets = true;
-  renderTicketList();
-}
-
-function showTicketBoard() {
-  showingClosedTickets = false;
-  renderTicketList();
-}
-
 function renderTicketBoard() {
   const lowestNumberFirst = (a, b) => ticketNumber(a) - ticketNumber(b);
   const columns = TICKET_BOARD_STATUSES.map(status => renderColumn({
@@ -426,18 +416,50 @@ function toggleTicketCard(id) {
 }
 
 // ============================================================
+// Routing: the URL names the view, so the browser's back button works.
+//   /               the ticket board
+//   /complete       closed tickets
+//   /tickets/<id>   one ticket
+// Flask serves index.html at each of these.
+// ============================================================
+function navigate(path) {
+  if (location.pathname !== path) history.pushState(null, '', path);
+  return showRoute();
+}
+
+async function showRoute() {
+  const ticketId = location.pathname.match(/^\/tickets\/(\d+)$/)?.[1];
+  if (ticketId) return showTicket(Number(ticketId));
+  hideTicket();
+  showingClosedTickets = location.pathname === '/complete';
+  renderTicketList();
+}
+
+window.addEventListener('popstate', showRoute);
+
+function selectTicket(id) { return navigate(`/tickets/${id}`); }
+function closeTicketDetail() { return navigate('/'); }
+function showTicketBoard() { return navigate('/'); }
+function showClosedTickets() { return navigate('/complete'); }
+
+// ============================================================
 // Ticket detail
 // ============================================================
-async function selectTicket(id) {
-  renderDetail(await api(`/tickets/${id}`));
+async function showTicket(id) {
+  try {
+    renderDetail(await api(`/tickets/${id}`));
+  } catch (e) {
+    toast(`Ticket ${id}: ${e.message}`, 'error');
+    history.replaceState(null, '', '/');
+    return showRoute();
+  }
   document.querySelector('.app').classList.add('detail-open');
 }
 
-function closeTicketDetail() {
+function hideTicket() {
   activeTicket = null;
   document.querySelector('.app').classList.remove('detail-open');
   document.getElementById('detailPane').innerHTML = '';
-  renderTicketList();
   renderHeaderStats();
 }
 
@@ -829,4 +851,4 @@ document.addEventListener('keydown', e => {
   }
 });
 
-loadTickets();
+loadTickets().then(showRoute);

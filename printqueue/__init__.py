@@ -39,8 +39,11 @@ def create_app(config=None):
     init_db(app.config["DB_PATH"])
     app.teardown_appcontext(database.close_db)
 
+    # The frontend's views; app.js picks the one the URL names.
     @app.route("/")
-    def index():
+    @app.route("/complete")
+    @app.route("/tickets/<int:ticket_id>")
+    def index(ticket_id=None):
         return send_from_directory(str(BASE_DIR), "index.html")
 
     app.register_blueprint(tickets.bp)
