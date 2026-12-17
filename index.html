@@ -27,20 +27,15 @@
         <span class="sidebar-title">Tickets</span>
         <div class="sidebar-header-buttons">
           <button class="btn btn-primary btn-sm" id="rescanBtn" onclick="rescanDirectory()">🔄 Scan for new tickets</button>
-          <button class="btn btn-secondary btn-sm" onclick="showClosedTickets()">View Closed</button>
+          <button class="btn btn-sm" onclick="showClosedTickets()">View Closed</button>
         </div>
       </div>
       <div class="ticket-list" id="ticketList">
-        <div class="loading" style="padding:16px">Loading tickets…</div>
+        <div class="empty-state">Loading tickets…</div>
       </div>
     </section>
 
-    <main class="detail" id="detailPane">
-      <div class="detail-empty">
-        <div class="detail-empty-icon">⬡</div>
-        <p>Select a ticket to view details</p>
-      </div>
-    </main>
+    <main class="detail" id="detailPane"></main>
   </div>
 </div>
 

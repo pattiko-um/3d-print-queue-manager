@@ -35,6 +35,7 @@ def ticket_fields(folder, metadata):
         "ticket_url": build_ticket_url(external_ticket_id),
         "responsible": metadata.get("responsible", ""),
         "description": metadata.get("description", ""),
+        "requested_at": metadata.get("requested_at") or None,
         **{field: str(metadata.get(field, "")) for field in SETTING_FIELDS},
     }
 

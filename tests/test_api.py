@@ -189,6 +189,25 @@ def test_invalid_print_updates(client, one_print, body):
     assert client.patch(f"/api/prints/{p['id']}", json=body).status_code == 400
 
 
+def test_prints_cannot_be_awaiting_input(client, one_print):
+    _, p = one_print
+    assert client.patch(f"/api/prints/{p['id']}", json={"status": "awaiting_input"}).status_code == 400
+    assert client.patch(f"/api/prints/{p['id']}", json={"status": "printing"}).status_code == 200
+
+
+def test_ticket_date_comes_from_ticket_data(client, stl_ticket):
+    data = ticket_json(stl_ticket)
+    data["created_date"] = "2026-11-02T14:30:00Z"
+    (stl_ticket / "ticket-data.json").write_text(json.dumps(data))
+    run_import(client)
+    assert get_ticket(client, ticket_id(stl_ticket))["requested_at"] == "2026-11-02T14:30:00Z"
+
+
+def test_ticket_date_is_empty_when_ticket_data_has_none(client, stl_ticket):
+    run_import(client)
+    assert get_ticket(client, ticket_id(stl_ticket))["requested_at"] is None
+
+
 def test_completing_copies_one_at_a_time(client, one_print):
     tid, p = one_print
     client.patch(f"/api/prints/{p['id']}", json={"quantity": 2})

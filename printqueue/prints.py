@@ -11,6 +11,8 @@ from printqueue.slicer import estimate_print, ticket_slicer_settings, write_tick
 
 bp = Blueprint("prints", __name__, url_prefix="/api")
 
+PRINT_STATUSES = ("to_do", "queued", "printing", "complete")
+
 
 def get_print(db, pid):
     return row_to_dict(db.execute("SELECT * FROM prints WHERE id=?", (pid,)).fetchone())
@@ -48,6 +50,8 @@ def update_print(pid):
     data = request.json or {}
     updates = {}
     if data.get("status", p["status"]) != p["status"]:
+        if data["status"] not in PRINT_STATUSES:
+            return jsonify({"error": f"status must be one of {', '.join(PRINT_STATUSES)}"}), 400
         updates["status"] = data["status"]
     if data.get("notes") is not None:
         updates["notes"] = data["notes"]

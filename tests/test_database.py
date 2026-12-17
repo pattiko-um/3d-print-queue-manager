@@ -1,7 +1,10 @@
 """Storing estimates and adding up a ticket's prints."""
 
+import sqlite3
+
 import pytest
 
+from db.init_db import init_db
 from printqueue import create_app
 from printqueue.database import get_db, insert_print, print_totals, update_print_analysis
 
@@ -79,3 +82,23 @@ def test_print_totals_count_every_copy():
 
 def test_print_totals_of_nothing():
     assert set(print_totals([]).values()) == {0}
+
+
+def test_migration_moves_awaiting_input_prints_to_to_do(tmp_path):
+    """Databases from before 0004 can hold prints awaiting input; they become to do."""
+    db_path = tmp_path / "old.db"
+    init_db(db_path)
+    conn = sqlite3.connect(db_path)
+    conn.execute("DELETE FROM migrations WHERE name LIKE '0004%'")
+    conn.execute("INSERT INTO tickets (id, title, created_at, updated_at) VALUES (1, 'Old', '', '')")
+    conn.execute("INSERT INTO prints (ticket_id, filename, filepath, status, created_at, updated_at) "
+                 "VALUES (1, 'a.stl', '/a.stl', 'awaiting_input', '', '')")
+    conn.execute("ALTER TABLE tickets DROP COLUMN requested_at")
+    conn.commit()
+    conn.close()
+
+    init_db(db_path)
+
+    conn = sqlite3.connect(db_path)
+    assert conn.execute("SELECT status FROM prints").fetchone()[0] == "to_do"
+    assert "requested_at" in [row[1] for row in conn.execute("PRAGMA table_info(tickets)")]

@@ -151,6 +151,7 @@ def load_ticket_metadata(path):
     return {
         "request_id": pick("request_id", "requestId"),
         "title": pick("title"),
+        "requested_at": pick("created_date", "created_at", "CreatedDate"),
         "requester": pick("requestor_full_name", "requestor", "requestorFullName", "requestor_email", "requestorEmail"),
         "username": pick("requestor_username", "requestorUsername"),
         "responsible": pick("responsible"),
